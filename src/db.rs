@@ -1274,7 +1274,10 @@ impl Database {
             now_case_tasks,
             open_cases_count: all_open
                 .iter()
-                .filter(|c| c.assignee_id == viewer.id || c.owner_id == viewer.id)
+                .filter(|c| {
+                    c.status != Status::Parked
+                        && (c.assignee_id == viewer.id || c.owner_id == viewer.id)
+                })
                 .count(),
             human_gates,
             active_agent_runs,
