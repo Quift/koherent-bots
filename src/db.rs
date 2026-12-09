@@ -266,6 +266,20 @@ impl Database {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS auth_states (
+                state TEXT PRIMARY KEY,
+                code_verifier TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS web_sessions (
+                session_blake3 TEXT PRIMARY KEY,
+                actor_id TEXT NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+                auth_method TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status);
             CREATE INDEX IF NOT EXISTS idx_cases_assignee ON cases(assignee_id);
             CREATE INDEX IF NOT EXISTS idx_cases_project ON cases(project_id);
@@ -321,6 +335,114 @@ impl Database {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    pub fn store_oidc_state(&self, state: &str, code_verifier: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO auth_states (state, code_verifier, created_at) VALUES (?1, ?2, ?3)",
+            params![state, code_verifier, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn consume_oidc_state(&self, state: &str) -> Result<Option<String>> {
+        let verifier: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT code_verifier FROM auth_states WHERE state = ?1",
+                params![state],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if verifier.is_some() {
+            self.conn
+                .execute("DELETE FROM auth_states WHERE state = ?1", params![state])?;
+        }
+        Ok(verifier)
+    }
+
+    pub fn bind_oidc_actor(
+        &self,
+        actor_id: &str,
+        display_name: &str,
+        oidc_sub: &str,
+    ) -> Result<Actor> {
+        if let Some(existing_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM actors WHERE oidc_sub = ?1",
+                params![oidc_sub],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return self
+                .get_actor(&existing_id)?
+                .context("bound OIDC actor disappeared");
+        }
+        self.ensure_actor(actor_id, "human", display_name)?;
+        self.conn.execute(
+            "UPDATE actors SET oidc_sub = ?1 WHERE id = ?2 AND oidc_sub IS NULL",
+            params![oidc_sub, actor_id],
+        )?;
+        self.get_actor(actor_id)?
+            .context("failed resolving bound OIDC actor")
+    }
+
+    pub fn create_web_session(&self, actor_id: &str, auth_method: &str) -> Result<String> {
+        if self.get_actor(actor_id)?.is_none() {
+            bail!(DbError::NotFound(format!("actor '{actor_id}'")));
+        }
+        let raw_cookie = format!("kohs_{}", crate::oidc::random_url_safe_token(32));
+        let digest = blake3::hash(raw_cookie.as_bytes()).to_hex().to_string();
+        let now = Utc::now();
+        let exp = (now + chrono::Duration::days(30)).to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO web_sessions (session_blake3, actor_id, auth_method, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![digest, actor_id, auth_method, now.to_rfc3339(), exp],
+        )?;
+        Ok(raw_cookie)
+    }
+
+    pub fn authenticate_web_session(&self, raw_cookie: &str) -> Result<Option<(Actor, String)>> {
+        let digest = blake3::hash(raw_cookie.trim().as_bytes())
+            .to_hex()
+            .to_string();
+        let now_s = now_iso();
+        self.conn
+            .query_row(
+                "SELECT a.id, a.kind, a.display_name, a.oidc_sub, a.created_at, s.auth_method
+                 FROM web_sessions s
+                 JOIN actors a ON a.id = s.actor_id
+                 WHERE s.session_blake3 = ?1 AND s.expires_at > ?2",
+                params![digest, now_s],
+                |row| {
+                    Ok((
+                        Actor {
+                            id: row.get(0)?,
+                            kind: row.get(1)?,
+                            display_name: row.get(2)?,
+                            oidc_sub: row.get(3)?,
+                            created_at: row.get(4)?,
+                        },
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn revoke_web_session(&self, raw_cookie: &str) -> Result<()> {
+        let digest = blake3::hash(raw_cookie.trim().as_bytes())
+            .to_hex()
+            .to_string();
+        self.conn.execute(
+            "DELETE FROM web_sessions WHERE session_blake3 = ?1",
+            params![digest],
+        )?;
+        Ok(())
     }
 
     /// Creates a new bearer API token (`koh_<hex>`) for `actor_id`, storing only its BLAKE3 hash.

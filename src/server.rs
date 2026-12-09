@@ -1,10 +1,15 @@
 use crate::db::{Database, DbError};
 use crate::models::{Actor, AgentState, CaseFilter, EventRecord, NewCase, Priority, Status, Visibility};
+use crate::oidc::{
+    OidcConfig, build_authorize_redirect_url, exchange_code_for_userinfo, random_url_safe_token,
+    resolve_actor_from_claims,
+};
 use crate::ooda::NewDocument;
+use crate::webapp::{INDEX_HTML, PWA_ICON_SVG, PWA_MANIFEST_JSON, PWA_SW_JS};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
@@ -16,20 +21,32 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
+const SESSION_COOKIE_NAME: &str = "koherent_session";
+
 #[derive(Clone)]
 pub struct AppState {
     pub db_path: PathBuf,
     pub events_tx: broadcast::Sender<EventRecord>,
     pub allow_local_dev_actor: Option<String>,
+    pub oidc: Option<OidcConfig>,
 }
 
 impl AppState {
     pub fn new(db_path: PathBuf, allow_local_dev_actor: Option<String>) -> Self {
+        Self::with_oidc(db_path, allow_local_dev_actor, OidcConfig::from_env())
+    }
+
+    pub fn with_oidc(
+        db_path: PathBuf,
+        allow_local_dev_actor: Option<String>,
+        oidc: Option<OidcConfig>,
+    ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         Self {
             db_path,
             events_tx,
             allow_local_dev_actor,
+            oidc,
         }
     }
 
@@ -98,12 +115,27 @@ impl IntoResponse for ApiError {
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        // Webapp & GrapheneOS PWA assets
+        .route("/", get(index_html_handler))
+        .route("/manifest.webmanifest", get(manifest_handler))
+        .route("/icon.svg", get(icon_handler))
+        .route("/sw.js", get(sw_handler))
+        // Zitadel OIDC + Session Cookie endpoints
+        .route("/auth/login", get(oidc_login_handler))
+        .route("/auth/callback", get(oidc_callback_handler))
+        .route("/auth/token-session", post(token_session_handler))
+        .route("/auth/logout", post(logout_handler))
+        .route("/api/v1/auth/me", get(auth_me_handler))
+        // Core REST + SSE API
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/summary", get(summary_handler))
         .route("/api/v1/projects", get(list_projects_handler))
         .route("/api/v1/cases", get(list_cases_handler).post(create_case_handler))
         .route("/api/v1/cases/{id}", get(get_case_handler))
-        .route("/api/v1/cases/{id}/tasks", get(list_case_tasks_handler))
+        .route(
+            "/api/v1/cases/{id}/tasks",
+            get(list_case_tasks_handler).post(create_case_task_handler),
+        )
         .route("/api/v1/cases/{id}/now", post(set_now_handler))
         .route("/api/v1/cases/{id}/claim", post(claim_case_handler))
         .route("/api/v1/cases/{id}/gate", post(open_gate_handler))
@@ -117,14 +149,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn authenticate(
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn authenticate_with_method(
     state: &AppState,
     db: &Database,
     headers: &HeaderMap,
     query_token: Option<&str>,
-) -> Result<Actor, ApiError> {
+) -> Result<(Actor, String), ApiError> {
     let bearer = headers
-        .get(axum::http::header::AUTHORIZATION)
+        .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim)
@@ -132,20 +177,195 @@ fn authenticate(
 
     if let Some(raw_token) = bearer {
         if let Some(actor) = db.authenticate_token(raw_token)? {
-            return Ok(actor);
+            return Ok((actor, "bearer".to_string()));
         }
         return Err(ApiError::unauthorized("invalid or revoked bearer token"));
+    }
+
+    if let Some(cookie_val) = extract_cookie(headers, SESSION_COOKIE_NAME)
+        && !cookie_val.is_empty()
+    {
+        if let Some((actor, method)) = db.authenticate_web_session(cookie_val)? {
+            return Ok((actor, method));
+        }
+        return Err(ApiError::unauthorized("expired or invalid web session"));
     }
 
     if let Some(ref dev_actor_id) = state.allow_local_dev_actor
         && let Some(actor) = db.get_actor(dev_actor_id)?
     {
-        return Ok(actor);
+        return Ok((actor, "local_dev".to_string()));
     }
 
     Err(ApiError::unauthorized(
-        "missing Authorization: Bearer <token> header",
+        "authentication required (Zitadel OIDC session or Bearer token)",
     ))
+}
+
+pub(crate) fn authenticate(
+    state: &AppState,
+    db: &Database,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<Actor, ApiError> {
+    authenticate_with_method(state, db, headers, query_token).map(|(a, _)| a)
+}
+
+fn static_response(content_type: &'static str, body: &'static str) -> Response {
+    let mut resp = body.into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+async fn index_html_handler() -> Response {
+    let mut resp = static_response("text/html; charset=utf-8", INDEX_HTML);
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
+        ),
+    );
+    resp
+}
+
+async fn manifest_handler() -> Response {
+    static_response("application/manifest+json; charset=utf-8", PWA_MANIFEST_JSON)
+}
+
+async fn icon_handler() -> Response {
+    static_response("image/svg+xml; charset=utf-8", PWA_ICON_SVG)
+}
+
+async fn sw_handler() -> Response {
+    static_response("application/javascript; charset=utf-8", PWA_SW_JS)
+}
+
+async fn auth_me_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let (actor, auth_method) = authenticate_with_method(&state, &db, &headers, None)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "actor": actor,
+        "auth_method": auth_method,
+        "oidc_enabled": state.oidc.is_some(),
+    })))
+}
+
+async fn oidc_login_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Redirect, ApiError> {
+    let Some(ref oidc) = state.oidc else {
+        return Ok(Redirect::to("/?oidc=not_configured"));
+    };
+    let oauth_state = random_url_safe_token(24);
+    let code_verifier = random_url_safe_token(32);
+    let db = state.open_db()?;
+    db.store_oidc_state(&oauth_state, &code_verifier)?;
+    let url = build_authorize_redirect_url(oidc, &oauth_state, &code_verifier)?;
+    Ok(Redirect::to(&url))
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcCallbackQuery {
+    code: String,
+    state: String,
+}
+
+async fn oidc_callback_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<OidcCallbackQuery>,
+) -> Result<Response, ApiError> {
+    let Some(ref oidc) = state.oidc else {
+        return Err(ApiError::bad_request("OIDC is not configured on this server"));
+    };
+    let verifier = {
+        let db = state.open_db()?;
+        db.consume_oidc_state(&q.state)?
+            .ok_or_else(|| ApiError::unauthorized("invalid or expired OIDC state"))?
+    };
+
+    let userinfo = exchange_code_for_userinfo(oidc, &q.code, &verifier)
+        .await
+        .map_err(|e| ApiError::unauthorized(format!("OIDC exchange failed: {e}")))?;
+    let (actor_id, display_name) = resolve_actor_from_claims(&userinfo);
+
+    let session_cookie = {
+        let db = state.open_db()?;
+        let actor = db.bind_oidc_actor(&actor_id, &display_name, &userinfo.sub)?;
+        let _ = db.record_event(
+            &actor.id,
+            "auth.oidc_login",
+            "actor",
+            &actor.id,
+            serde_json::json!({ "sub": userinfo.sub, "email": userinfo.email }),
+        )?;
+        db.create_web_session(&actor.id, "zitadel_oidc")?
+    };
+
+    let cookie_header = format!(
+        "{SESSION_COOKIE_NAME}={session_cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
+    );
+    let mut resp = Redirect::to("/").into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie_header).map_err(|e| ApiError::bad_request(e.to_string()))?,
+    );
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenSessionReq {
+    token: String,
+}
+
+async fn token_session_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TokenSessionReq>,
+) -> Result<Response, ApiError> {
+    let db = state.open_db()?;
+    let actor = db
+        .authenticate_token(&req.token)?
+        .ok_or_else(|| ApiError::unauthorized("invalid or revoked bearer token"))?;
+    let session_cookie = db.create_web_session(&actor.id, "token_session")?;
+    let cookie_header = format!(
+        "{SESSION_COOKIE_NAME}={session_cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
+    );
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "actor": actor,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie_header).map_err(|e| ApiError::bad_request(e.to_string()))?,
+    );
+    Ok(resp)
+}
+
+async fn logout_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(cookie_val) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        let db = state.open_db()?;
+        let _ = db.revoke_web_session(cookie_val);
+    }
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "koherent_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+        ),
+    );
+    Ok(resp)
 }
 
 async fn health_handler() -> Json<serde_json::Value> {
@@ -238,6 +458,32 @@ async fn list_case_tasks_handler(
     let actor = authenticate(&state, &db, &headers, None)?;
     let tasks = db.list_tasks_for_case(&actor, &id)?;
     Ok(Json(serde_json::json!({ "ok": true, "tasks": tasks })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTaskReq {
+    title: String,
+    assignee_id: Option<String>,
+}
+
+async fn create_case_task_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateTaskReq>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    if req.title.trim().is_empty() {
+        return Err(ApiError::bad_request("task title cannot be empty"));
+    }
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let assignee = req.assignee_id.unwrap_or_else(|| actor.id.clone());
+    let (task, ev) = db.add_task(&actor, Some(&id), None, req.title.trim(), &assignee)?;
+    state.publish(ev);
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "ok": true, "task": task })),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
