@@ -1,0 +1,18 @@
+# Caddy reverse proxy configuration for work.koherent.se (Bedroom Lenovo Server)
+work.koherent.se {
+    encode zstd gzip
+
+    # Reverse proxy to koherentd (flush_interval -1 keeps SSE stream unbuffered)
+    reverse_proxy 127.0.0.1:8787 {
+        flush_interval -1
+    }
+
+    # Standard CalDAV well-known discovery for DAVx5 on GrapheneOS Pixel 11
+    redir /.well-known/caldav /caldav/ 301
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+}

@@ -1,39 +1,77 @@
-# Koherent (`work.koherent.se`)
+# Koherent Bots (`work.koherent.se`)
 
-Local-first human & agentic Life OS engine (SQLite WAL + OODA Document Loop + HTTP/SSE + CLI) built in Rust for Omarchy desktops and GrapheneOS Pixel 11s.
+Local-first human & agentic Life OS engine built in Rust + QML/Qt6 Quick for **Omarchy** desktops (Pierre-Emil & Solveig), **Bedroom Lenovo Server + Zyxel NAS**, and **GrapheneOS Pixel 11** phones.
 
-## Quick Commands
+---
+
+## Architecture (Etapps E1–E6)
+
+| Component | Path | Role |
+|---|---|---|
+| **Core Engine, CLI, HTTP/SSE, MCP & CalDAV** | `src/` (`koherent`) | Single static Rust binary over SQLite WAL: Life OS hierarchy (`Pillar → Goal → Contract → Project → Case → Task`), `BLAKE3` OODA Document Manifests, Zitadel OIDC + PKCE `S256` & Bearer tokens, JSON-RPC MCP server, RFC 5545 CalDAV/iCal, and 3-tier NAS storage tiering |
+| **Omarchy Bar Plugin** | `omarchy-plugin/pierre-emil.koherent/` | Event-driven Quickshell QML widget (`FileView` zero-polling) showing active **Now** focus, `[x]` checkoffs in `PopupCard`, and urgent `blocked_on_human` agent gate alerts |
+| **Native Omarchy Desktop App** | `desktop-app/` (`koherent-app`) | Keyboard-first C++/Qt6 Quick window (`Super + Space`), live Omarchy `colors.toml` theme & Hyprland corner rounding, `en`/`da`/`sv`/`fr` translations |
+| **`work.koherent.se` Webapp & PWA** | `src/webapp.rs` | Responsive desktop/TV/mobile Webapp & installable GrapheneOS Pixel 11 PWA with Zitadel OIDC (Passkeys) + SSE real-time updates |
+| **Hermes Worker Skill** | `hermes-skill/SKILL.md` | Atomic job claiming (`koherent --actor hermes next`), `BLAKE3` document verification, and human gate handoff |
+| **Bedroom Server Deploy Bundle** | `deploy/` | `systemd` services & timers (`koherentd`, 30m OODA + 7d cold media sweep, hourly Zyxel NAS backup) + `Caddyfile` for `work.koherent.se` |
+
+---
+
+## CLI Quick Reference
 
 ```bash
-# Import existing Life OS Vault non-destructively
-cargo run -- import-vault ~/Documents/Pierre-Emil
+# Non-destructively import Obsidian Life OS Vault into SQLite
+koherent import-vault ~/Documents/Pierre-Emil
 
-# View your active "Now" focus, human gates, agent runs & doc freshness
-cargo run -- summary
+# View active Now focus, human gates, active agent runs & OODA doc freshness
+koherent summary
+koherent --actor solveig summary
 
-# List open cases (add --json for agents)
-cargo run -- cases
-cargo run -- --actor solveig cases
+# Set active Now task (instantly updates Omarchy Bar & Native App)
+koherent now <case_id>
 
-# Set active "Now" focus item for the Omarchy Bar
-cargo run -- now 2026-12-09-koherent-bots-e1-core-db-cli-ooda
+# Register project deliverable/spec & run BLAKE3 OODA freshness inspection
+koherent doc register --project <proj_id> --title "Spec" --kind spec --path /path/to/spec.md
+koherent doc depend <downstream_doc_id> --on <upstream_doc_id>
+koherent ooda scan
 
-# Register project documents & run OODA freshness scan
-cargo run -- doc register \
-  --project 2026-12-09-koherent-bots \
-  --title "E1 Core Technical Specification" \
-  --kind spec \
-  --path ~/src/koherent/contracts/e1-core-db-cli-ooda.md
+# Hermes atomic queue claim / human decision gate / completion
+koherent --actor hermes --json next --session hermes-1
+koherent --actor hermes gate <case_id> --prompt "Approve section 3 pricing?" --human pierre-emil
+koherent resolve-gate <case_id> --decision "Approved" --next-assignee hermes
 
-cargo run -- ooda scan
+# Issue Bearer token for DAVx5 (GrapheneOS CalDAV), PWA, or Hermes
+koherent token create --for-actor pierre-emil --label "pixel11-davx5"
 
-# Create a Bearer API token for Omarchy Bar or Hermes
-cargo run -- token create --for-actor hermes --label "hermes-worker"
+# Hot/Cold Media Tiering (BLAKE3 verify-before-evict, .md/<10MB kept local) & NAS Backups
+koherent storage offload <project_id> --dry-run
+koherent storage offload <project_id>
+koherent storage hydrate <project_id>
+koherent storage sweep --grace-days 7
+koherent storage backup --watch ~/Documents/Pierre-Emil/products
 
-# Run the HTTP + SSE daemon
-cargo run -- serve --bind 127.0.0.1:8787
+# Run HTTP/Webapp/CalDAV/SSE daemon or stdio MCP server
+koherent serve --bind 127.0.0.1:8787
+koherent --actor hermes mcp
 ```
 
-## Specifications
+---
 
-- `contracts/e1-core-db-cli-ooda.md` — Etapp E1 Core Daemon, SQLite, CLI & OODA Manifest
+## GrapheneOS Pixel 11 Integration
+
+1. **Webapp PWA:** Open `https://work.koherent.se` in Vanadium → sign in with Zitadel Passkey (or personal token) → **Add to Home screen**.
+2. **CalDAV Calendar & Tasks (`DAVx⁵`):**
+   - Base URL: `https://work.koherent.se/.well-known/caldav`
+   - Username: `pierre-emil` (or `solveig`)
+   - Password: `<token from 'koherent token create'>`
+
+---
+
+## Technical Specifications (`contracts/`)
+
+- `contracts/e1-core-db-cli-ooda.md`
+- `contracts/e2-omarchy-bar.md`
+- `contracts/e3-webapp-zitadel.md`
+- `contracts/e4-hermes-caldav.md`
+- `contracts/e5-storage-tiering.md`
+- `contracts/e6-desktop-deploy.md`

@@ -1,0 +1,18 @@
+[Unit]
+Description=Koherent Life OS Daemon (work.koherent.se)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pierre-emil
+EnvironmentFile=-/etc/koherent/koherent.env
+ExecStart=/usr/local/bin/koherent serve
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/koherent /home/pierre-emil /mnt/zyxel-nas
+
+[Install]
+WantedBy=multi-user.target

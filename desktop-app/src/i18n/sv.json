@@ -1,0 +1,29 @@
+{
+  "%Ln human gates": {
+    "one": "%Ln mänsklig grind",
+    "other": "%Ln mänskliga grindar"
+  },
+  "%Ln open cases": {
+    "one": "%Ln öppet ärende",
+    "other": "%Ln öppna ärenden"
+  },
+  "Approve Gate": "Godkänn grind",
+  "Approve pending human gate": "Godkänn väntande mänsklig grind",
+  "Case title": "Ärendets titel",
+  "Complete": "Slutför",
+  "Complete selected case": "Slutför valt ärende",
+  "Create a new case": "Skapa ett nytt ärende",
+  "Focus Now": "Fokus nu",
+  "Hand selected case to Hermes": "Lämna över valt ärende till Hermes",
+  "Hand to Hermes": "Till Hermes",
+  "NOW FOCUS": "FOKUS NU",
+  "New Case": "Nytt ärende",
+  "No active focus selected": "Inget aktivt fokus valt",
+  "OODA Scan": "OODA-kontroll",
+  "Press N to create a case": "Tryck N för att skapa ett ärende",
+  "Quit": "Avsluta",
+  "Run OODA document scan": "Kör OODA-dokumentkontroll",
+  "Select a case to view details": "Välj ett ärende för att se detaljer",
+  "Set selected case as active Now focus": "Sätt valt ärende som aktivt fokus",
+  "Show or hide the shortcuts": "Visa eller dölj genvägar"
+}

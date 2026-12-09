@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Koherent
+Name[da]=Koherent
+Name[sv]=Koherent
+Name[fr]=Koherent
+Comment=Human and agentic Life OS tasks, focus, and OODA documents
+Comment[da]=Opgaver, aktivt fokus og OODA-dokumenter
+Comment[sv]=Uppgifter, aktivt fokus och OODA-dokument för Life OS
+Comment[fr]=Tâches, focus actif et documents OODA pour Life OS
+Exec=koherent-app
+Icon=koherent-app
+Terminal=false
+Categories=Utility;Office;ProjectManagement;
+StartupWMClass=koherent-app

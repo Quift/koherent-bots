@@ -1,0 +1,31 @@
+{
+  "%Ln human gates": {
+    "one": "%Ln décision requise",
+    "many": "%Ln de décisions requises",
+    "other": "%Ln décisions requises"
+  },
+  "%Ln open cases": {
+    "one": "%Ln dossier ouvert",
+    "many": "%Ln de dossiers ouverts",
+    "other": "%Ln dossiers ouverts"
+  },
+  "Approve Gate": "Approuver",
+  "Approve pending human gate": "Approuver la décision en attente",
+  "Case title": "Titre du dossier",
+  "Complete": "Terminer",
+  "Complete selected case": "Terminer le dossier sélectionné",
+  "Create a new case": "Créer un nouveau dossier",
+  "Focus Now": "Focus actif",
+  "Hand selected case to Hermes": "Confier le dossier sélectionné à Hermes",
+  "Hand to Hermes": "Vers Hermes",
+  "NOW FOCUS": "EN COURS",
+  "New Case": "Nouveau dossier",
+  "No active focus selected": "Aucun focus actif sélectionné",
+  "OODA Scan": "Scan OODA",
+  "Press N to create a case": "Appuyez sur N pour créer un dossier",
+  "Quit": "Quitter",
+  "Run OODA document scan": "Lancer le scan documentaire OODA",
+  "Select a case to view details": "Sélectionnez un dossier pour voir les détails",
+  "Set selected case as active Now focus": "Définir le dossier sélectionné comme focus actif",
+  "Show or hide the shortcuts": "Afficher ou masquer les raccourcis"
+}

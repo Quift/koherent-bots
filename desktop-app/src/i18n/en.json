@@ -1,0 +1,29 @@
+{
+  "%Ln human gates": {
+    "one": "%Ln human gate",
+    "other": "%Ln human gates"
+  },
+  "%Ln open cases": {
+    "one": "%Ln open case",
+    "other": "%Ln open cases"
+  },
+  "Approve Gate": "Approve Gate",
+  "Approve pending human gate": "Approve pending human gate",
+  "Case title": "Case title",
+  "Complete": "Complete",
+  "Complete selected case": "Complete selected case",
+  "Create a new case": "Create a new case",
+  "Focus Now": "Focus Now",
+  "Hand selected case to Hermes": "Hand selected case to Hermes",
+  "Hand to Hermes": "Hand to Hermes",
+  "NOW FOCUS": "NOW FOCUS",
+  "New Case": "New Case",
+  "No active focus selected": "No active focus selected",
+  "OODA Scan": "OODA Scan",
+  "Press N to create a case": "Press N to create a case",
+  "Quit": "Quit",
+  "Run OODA document scan": "Run OODA document scan",
+  "Select a case to view details": "Select a case to view details",
+  "Set selected case as active Now focus": "Set selected case as active Now focus",
+  "Show or hide the shortcuts": "Show or hide the shortcuts"
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Koherent OODA Document Freshness Scan & 7-Day Cold Media Sweep
+After=koherentd.service
+
+[Service]
+Type=oneshot
+User=pierre-emil
+EnvironmentFile=-/etc/koherent/koherent.env
+ExecStart=/usr/local/bin/koherent --actor system ooda scan
+ExecStartPost=/usr/local/bin/koherent --actor system storage sweep --grace-days 7

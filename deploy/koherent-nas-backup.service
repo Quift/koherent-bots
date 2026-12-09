@@ -1,0 +1,9 @@
+[Unit]
+Description=Koherent Hourly Online SQLite & Products Backup to Zyxel NAS
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pierre-emil
+EnvironmentFile=-/etc/koherent/koherent.env
+ExecStart=/usr/local/bin/koherent --actor system storage backup --watch /home/pierre-emil/Documents/Pierre-Emil/products --watch /home/pierre-emil/Documents/Pierre-Emil/knowledge --watch /home/pierre-emil/Documents/Pierre-Emil/journaling

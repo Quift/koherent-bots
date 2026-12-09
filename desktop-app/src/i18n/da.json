@@ -1,0 +1,29 @@
+{
+  "%Ln human gates": {
+    "one": "%Ln beslutningspunkt",
+    "other": "%Ln beslutningspunkter"
+  },
+  "%Ln open cases": {
+    "one": "%Ln åben sag",
+    "other": "%Ln åbne sager"
+  },
+  "Approve Gate": "Godkend",
+  "Approve pending human gate": "Godkend ventende beslutningspunkt",
+  "Case title": "Sagens titel",
+  "Complete": "Afslut",
+  "Complete selected case": "Afslut valgt sag",
+  "Create a new case": "Opret en ny sag",
+  "Focus Now": "Fokus nu",
+  "Hand selected case to Hermes": "Overdrag valgt sag til Hermes",
+  "Hand to Hermes": "Til Hermes",
+  "NOW FOCUS": "AKTIVT FOKUS",
+  "New Case": "Ny sag",
+  "No active focus selected": "Intet aktivt fokus valgt",
+  "OODA Scan": "OODA-scan",
+  "Press N to create a case": "Tryk N for at oprette en sag",
+  "Quit": "Afslut",
+  "Run OODA document scan": "Kør OODA-dokumentscanning",
+  "Select a case to view details": "Vælg en sag for at se detaljer",
+  "Set selected case as active Now focus": "Sæt valgt sag som aktivt fokus",
+  "Show or hide the shortcuts": "Vis eller skjul genveje"
+}
