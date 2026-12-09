@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use koherent::db::Database;
+use koherent::mcp::run_mcp_stdio;
 use koherent::models::{AgentState, CaseFilter, NewCase, Priority, Status, Visibility};
 use koherent::ooda::NewDocument;
 use koherent::server::{AppState, build_router};
@@ -153,6 +154,15 @@ enum Commands {
         vault_dir: PathBuf,
     },
 
+    /// Atomically claim the next queued agent case or OODA task (used by Hermes cron/workers)
+    Next {
+        #[arg(long, default_value = "hermes-worker")]
+        session: String,
+    },
+
+    /// Run the JSON-RPC 2.0 Model Context Protocol (MCP) server over stdin/stdout
+    Mcp,
+
     /// Run the HTTP REST + SSE daemon (koherentd)
     Serve {
         #[arg(long, env = "KOHERENT_BIND", default_value = "127.0.0.1:8787")]
@@ -229,6 +239,10 @@ enum TokenCommands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if matches!(cli.command, Commands::Mcp) {
+        return run_mcp_stdio(&cli.db, &cli.actor).await;
+    }
 
     if let Commands::Serve {
         bind,
@@ -631,7 +645,20 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Serve { .. } => unreachable!(),
+        Commands::Next { session } => {
+            let job = db.claim_next_agent_job(&actor, &session)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "job": job }))?
+                );
+            } else if let Some(j) = job {
+                println!("{}", serde_json::to_string_pretty(&j)?);
+            } else {
+                println!("No queued jobs for @{}", actor.id);
+            }
+        }
+        Commands::Mcp | Commands::Serve { .. } => unreachable!(),
     }
 
     Ok(())

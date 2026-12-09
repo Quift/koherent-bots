@@ -1,0 +1,312 @@
+use crate::db::Database;
+use crate::models::{Actor, Case, CaseFilter, Document, Status, Task};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "job_kind", rename_all = "snake_case")]
+pub enum AgentJob {
+    Case {
+        case: Case,
+        tasks: Vec<Task>,
+        documents: Vec<Document>,
+    },
+    OodaTask {
+        task: Task,
+        document: Option<Document>,
+    },
+}
+
+impl Database {
+    /// Atomically finds and claims the highest-priority open Case (or open OODA document task)
+    /// assigned to `actor` (e.g. `hermes`). Returns `Ok(None)` when the queue is empty.
+    pub fn claim_next_agent_job(
+        &self,
+        actor: &Actor,
+        session_id: &str,
+    ) -> Result<Option<AgentJob>> {
+        let candidates = self.list_cases(
+            actor,
+            &CaseFilter {
+                status: Some(Status::Active),
+                assignee_id: Some(actor.id.clone()),
+                project_id: None,
+                agent_state: None,
+                include_closed: false,
+            },
+        )?;
+
+        for candidate in candidates {
+            if candidate.lock_session.is_some()
+                && candidate.lock_session.as_deref() != Some(session_id)
+            {
+                continue;
+            }
+            if let Ok((claimed, _)) = self.claim_case(actor, &candidate.id, session_id) {
+                let tasks = self.list_tasks_for_case(actor, &claimed.id)?;
+                let all_docs = self.list_documents(claimed.project_id.as_deref())?;
+                let documents = all_docs
+                    .into_iter()
+                    .filter(|d| {
+                        d.case_id.as_deref() == Some(claimed.id.as_str())
+                            || (claimed.project_id.is_some() && d.project_id == claimed.project_id)
+                    })
+                    .collect();
+                return Ok(Some(AgentJob::Case {
+                    case: claimed,
+                    tasks,
+                    documents,
+                }));
+            }
+        }
+
+        // Next check open OODA document tasks assigned to this agent.
+        let ooda_tasks = self.list_open_ooda_tasks()?;
+        if let Some(task) = ooda_tasks.into_iter().find(|t| t.assignee_id == actor.id) {
+            let document = match task.ooda_doc_id.as_deref() {
+                Some(doc_id) => self.get_document(doc_id).ok(),
+                None => None,
+            };
+            return Ok(Some(AgentJob::OodaTask { task, document }));
+        }
+
+        Ok(None)
+    }
+}
+
+/// Pure JSON-RPC 2.0 MCP request handler (used by both `koherent mcp` stdio loop and integration tests).
+/// Returns `None` for JSON-RPC notifications (requests without `"id"`).
+pub fn handle_mcp_request(
+    db: &Database,
+    actor: &Actor,
+    req: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let id = req.get("id").cloned();
+
+    // JSON-RPC notifications have no `id` and expect no response.
+    id.as_ref()?;
+    let id_val = id.unwrap();
+
+    let params = req
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    match method {
+        "initialize" => Some(jsonrpc_ok(
+            id_val,
+            serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "koherent",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        )),
+        "ping" => Some(jsonrpc_ok(id_val, serde_json::json!({}))),
+        "tools/list" => Some(jsonrpc_ok(
+            id_val,
+            serde_json::json!({
+                "tools": [
+                    {
+                        "name": "koherent_summary",
+                        "description": "Get active Now focus, open human gates, running agent jobs, and OODA document freshness counts.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "koherent_next_agent_job",
+                        "description": "Atomically claim the highest-priority queued case or OODA document task assigned to this agent.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "session_id": { "type": "string", "description": "Unique agent session identifier for lock ownership" }
+                            },
+                            "required": ["session_id"]
+                        }
+                    },
+                    {
+                        "name": "koherent_open_gate",
+                        "description": "Pause a case at a human decision gate (blocked_on_human), alerting the Omarchy Bar and work.koherent.se.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "case_id": { "type": "string" },
+                                "prompt": { "type": "string", "description": "Concrete question or approval needed from the human" },
+                                "target_human": { "type": "string", "description": "Optional target human actor (pierre-emil or solveig)" }
+                            },
+                            "required": ["case_id", "prompt"]
+                        }
+                    },
+                    {
+                        "name": "koherent_complete_job",
+                        "description": "Verify an updated OODA document (BLAKE3) and/or close a completed case with an audit outcome.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "case_id": { "type": "string" },
+                                "doc_id": { "type": "string" },
+                                "outcome": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "koherent_ooda_scan",
+                        "description": "Scan all registered project documents for missing files or upstream BLAKE3 drift and generate OODA tasks.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    }
+                ]
+            }),
+        )),
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+
+            match dispatch_tool_call(db, actor, tool_name, &args) {
+                Ok(val) => Some(jsonrpc_ok(
+                    id_val,
+                    serde_json::json!({
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string_pretty(&val).unwrap_or_default()
+                        }],
+                        "isError": false
+                    }),
+                )),
+                Err(err) => Some(jsonrpc_ok(
+                    id_val,
+                    serde_json::json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!("error: {err}")
+                        }],
+                        "isError": true
+                    }),
+                )),
+            }
+        }
+        other => Some(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "error": {
+                "code": -32601,
+                "message": format!("method not found: {other}")
+            }
+        })),
+    }
+}
+
+fn dispatch_tool_call(
+    db: &Database,
+    actor: &Actor,
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    match tool_name {
+        "koherent_summary" => {
+            let s = db.build_summary(actor)?;
+            Ok(serde_json::to_value(s)?)
+        }
+        "koherent_next_agent_job" => {
+            let session_id = args
+                .get("session_id")
+                .and_then(|s| s.as_str())
+                .unwrap_or("mcp-agent");
+            let job = db.claim_next_agent_job(actor, session_id)?;
+            Ok(serde_json::json!({ "job": job }))
+        }
+        "koherent_open_gate" => {
+            let case_id = args
+                .get("case_id")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing case_id"))?;
+            let prompt = args
+                .get("prompt")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing prompt"))?;
+            let target_human = args.get("target_human").and_then(|s| s.as_str());
+            let (case, _) = db.open_human_gate(actor, case_id, prompt, target_human)?;
+            Ok(serde_json::to_value(case)?)
+        }
+        "koherent_complete_job" => {
+            let mut result = serde_json::Map::new();
+            if let Some(doc_id) = args.get("doc_id").and_then(|s| s.as_str()) {
+                let (doc, _) = db.verify_document(actor, doc_id)?;
+                result.insert("verified_document".to_string(), serde_json::to_value(doc)?);
+            }
+            if let Some(case_id) = args.get("case_id").and_then(|s| s.as_str()) {
+                let outcome = args
+                    .get("outcome")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Completed by MCP agent");
+                let (case, _) = db.close_case(actor, case_id, outcome)?;
+                result.insert("closed_case".to_string(), serde_json::to_value(case)?);
+            }
+            Ok(serde_json::Value::Object(result))
+        }
+        "koherent_ooda_scan" => {
+            let (report, _) = db.scan_documents(actor)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        other => anyhow::bail!("unknown tool '{other}'"),
+    }
+}
+
+fn jsonrpc_ok(id: serde_json::Value, result: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+/// Runs the line-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
+pub async fn run_mcp_stdio(db_path: &std::path::Path, actor_id: &str) -> Result<()> {
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut lines = BufReader::new(stdin).lines();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                });
+                let mut s = serde_json::to_string(&err_resp)?;
+                s.push('\n');
+                stdout.write_all(s.as_bytes()).await?;
+                stdout.flush().await?;
+                continue;
+            }
+        };
+
+        let db = Database::open(db_path)?;
+        db.ensure_actor(actor_id, "agent", actor_id)?;
+        let actor = db
+            .get_actor(actor_id)?
+            .ok_or_else(|| anyhow::anyhow!("missing actor {actor_id}"))?;
+
+        if let Some(resp) = handle_mcp_request(&db, &actor, &req) {
+            let mut s = serde_json::to_string(&resp)?;
+            s.push('\n');
+            stdout.write_all(s.as_bytes()).await?;
+            stdout.flush().await?;
+        }
+    }
+
+    Ok(())
+}

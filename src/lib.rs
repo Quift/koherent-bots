@@ -1,4 +1,6 @@
+pub mod caldav;
 pub mod db;
+pub mod mcp;
 pub mod models;
 pub mod oidc;
 pub mod ooda;

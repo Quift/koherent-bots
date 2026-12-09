@@ -1,3 +1,6 @@
+use crate::caldav::{
+    build_caldav_multistatus_xml, build_icalendar_feed, decode_basic_auth_password,
+};
 use crate::db::{Database, DbError};
 use crate::models::{Actor, AgentState, CaseFilter, EventRecord, NewCase, Priority, Status, Visibility};
 use crate::oidc::{
@@ -7,10 +10,10 @@ use crate::oidc::{
 use crate::ooda::NewDocument;
 use crate::webapp::{INDEX_HTML, PWA_ICON_SVG, PWA_MANIFEST_JSON, PWA_SW_JS};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -146,6 +149,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/documents/{id}/verify", post(verify_doc_handler))
         .route("/api/v1/ooda/scan", post(ooda_scan_handler))
         .route("/api/v1/events/stream", get(sse_stream_handler))
+        // CalDAV / iCalendar (RFC 5545 + DAVx5 GrapheneOS discovery)
+        .route("/.well-known/caldav", any(well_known_caldav_handler))
+        .route("/caldav", any(caldav_root_handler))
+        .route("/caldav/", any(caldav_root_handler))
+        .route("/caldav/calendar.ics", get(caldav_ics_handler))
+        .route("/caldav/{actor}/", any(caldav_actor_collection_handler))
+        .route("/caldav/{actor}/calendar.ics", get(caldav_actor_ics_handler))
         .with_state(state)
 }
 
@@ -180,6 +190,20 @@ fn authenticate_with_method(
             return Ok((actor, "bearer".to_string()));
         }
         return Err(ApiError::unauthorized("invalid or revoked bearer token"));
+    }
+
+    // HTTP Basic Auth (`username:koh_<token>`) for CalDAV clients such as DAVx5 on GrapheneOS.
+    if let Some(basic_b64) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Basic "))
+    {
+        if let Some((_username, pass_token)) = decode_basic_auth_password(basic_b64)
+            && let Some(actor) = db.authenticate_token(&pass_token)?
+        {
+            return Ok((actor, "basic_token".to_string()));
+        }
+        return Err(ApiError::unauthorized("invalid Basic credentials"));
     }
 
     if let Some(cookie_val) = extract_cookie(headers, SESSION_COOKIE_NAME)
@@ -746,4 +770,141 @@ async fn sse_stream_handler(
         Some(Ok(SseEvent::default().event(ev.event_kind).data(data)))
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn well_known_caldav_handler() -> Response {
+    let mut resp = StatusCode::MOVED_PERMANENTLY.into_response();
+    resp.headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static("/caldav/"));
+    resp
+}
+
+fn caldav_unauthorized_response() -> Response {
+    let mut resp = ApiError::unauthorized("CalDAV authentication required").into_response();
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"Koherent CalDAV\""),
+    );
+    resp
+}
+
+fn caldav_options_response() -> Response {
+    let mut resp = StatusCode::OK.into_response();
+    resp.headers_mut().insert(
+        HeaderValue::from_static("dav")
+            .to_str()
+            .ok()
+            .and_then(|s| header::HeaderName::from_str(s).ok())
+            .unwrap(),
+        HeaderValue::from_static("1, 2, calendar-access"),
+    );
+    resp.headers_mut().insert(
+        header::ALLOW,
+        HeaderValue::from_static("OPTIONS, GET, HEAD, PROPFIND"),
+    );
+    resp
+}
+
+async fn caldav_root_handler(
+    method: Method,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SseQuery>,
+) -> Response {
+    if method == Method::OPTIONS {
+        return caldav_options_response();
+    }
+    let Ok(db) = state.open_db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(actor) = authenticate(&state, &db, &headers, q.token.as_deref()) else {
+        return caldav_unauthorized_response();
+    };
+    let xml = build_caldav_multistatus_xml(&actor.id);
+    let mut resp = (StatusCode::MULTI_STATUS, xml).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    resp
+}
+
+async fn caldav_actor_collection_handler(
+    method: Method,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(target_actor): AxumPath<String>,
+    Query(q): Query<SseQuery>,
+) -> Response {
+    if method == Method::OPTIONS {
+        return caldav_options_response();
+    }
+    let Ok(db) = state.open_db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(actor) = authenticate(&state, &db, &headers, q.token.as_deref()) else {
+        return caldav_unauthorized_response();
+    };
+    if actor.id != target_actor && actor.kind != "system" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let xml = build_caldav_multistatus_xml(&actor.id);
+    let mut resp = (StatusCode::MULTI_STATUS, xml).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    resp
+}
+
+async fn caldav_ics_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SseQuery>,
+) -> Response {
+    let Ok(db) = state.open_db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(actor) = authenticate(&state, &db, &headers, q.token.as_deref()) else {
+        return caldav_unauthorized_response();
+    };
+    match build_icalendar_feed(&db, &actor) {
+        Ok(ics) => {
+            let mut resp = (StatusCode::OK, ics).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/calendar; charset=utf-8"),
+            );
+            resp
+        }
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+async fn caldav_actor_ics_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(target_actor): AxumPath<String>,
+    Query(q): Query<SseQuery>,
+) -> Response {
+    let Ok(db) = state.open_db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(actor) = authenticate(&state, &db, &headers, q.token.as_deref()) else {
+        return caldav_unauthorized_response();
+    };
+    if actor.id != target_actor && actor.kind != "system" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match build_icalendar_feed(&db, &actor) {
+        Ok(ics) => {
+            let mut resp = (StatusCode::OK, ics).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/calendar; charset=utf-8"),
+            );
+            resp
+        }
+        Err(e) => ApiError::from(e).into_response(),
+    }
 }
