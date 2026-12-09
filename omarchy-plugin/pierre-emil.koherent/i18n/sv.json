@@ -1,0 +1,29 @@
+{
+  "bar.idle": "Koherent",
+  "bar.tooltipIdle": "Koherent — inget aktivt Now-uppdrag valt",
+  "bar.tooltipNow": "Nu: %1",
+  "bar.tooltipGates": {
+    "one": "%1 agent väntar på ditt beslut",
+    "other": "%1 agenter väntar på ditt beslut"
+  },
+  "popup.header": "Koherent Life OS",
+  "popup.nowHeading": "FOKUS NU",
+  "popup.noFocus": "Inget aktivt Now-uppdrag valt",
+  "popup.gatesHeading": "MÄNSKLIGA GRINDAR",
+  "popup.approve": "Godkänn",
+  "popup.openCases": {
+    "one": "%1 öppet ärende",
+    "other": "%1 öppna ärenden"
+  },
+  "popup.agentRuns": {
+    "one": "%1 aktiv agent",
+    "other": "%1 aktiva agenter"
+  },
+  "popup.docsFresh": "Dokument OK (%1)",
+  "popup.docsStale": {
+    "one": "%1 inaktuellt dok",
+    "other": "%1 inaktuella dok"
+  },
+  "popup.scanOoda": "OODA-kontroll",
+  "notify.gateTitle": "Koherent — Agent väntar på beslut"
+}

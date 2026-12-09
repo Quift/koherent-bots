@@ -1,0 +1,29 @@
+{
+  "bar.idle": "Koherent",
+  "bar.tooltipIdle": "Koherent — no active Now focus selected",
+  "bar.tooltipNow": "Now: %1",
+  "bar.tooltipGates": {
+    "one": "%1 agent waiting for your decision",
+    "other": "%1 agents waiting for your decision"
+  },
+  "popup.header": "Koherent Life OS",
+  "popup.nowHeading": "NOW FOCUS",
+  "popup.noFocus": "No active Now task selected",
+  "popup.gatesHeading": "HUMAN GATES",
+  "popup.approve": "Approve",
+  "popup.openCases": {
+    "one": "%1 open case",
+    "other": "%1 open cases"
+  },
+  "popup.agentRuns": {
+    "one": "%1 agent active",
+    "other": "%1 agents active"
+  },
+  "popup.docsFresh": "Docs OK (%1)",
+  "popup.docsStale": {
+    "one": "%1 stale doc",
+    "other": "%1 stale docs"
+  },
+  "popup.scanOoda": "OODA Scan",
+  "notify.gateTitle": "Koherent — Agent Needs Decision"
+}

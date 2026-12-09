@@ -7,11 +7,12 @@ use chrono::Utc;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 pub struct Database {
     pub(crate) conn: Connection,
+    pub(crate) snapshot_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,14 +76,23 @@ impl Database {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open SQLite database {}", path.display()))?;
-        let db = Self { conn };
+        let snapshot_dir = path.parent().map(Path::to_path_buf);
+        let db = Self { conn, snapshot_dir };
         db.init()?;
+        if let Some(ref dir) = db.snapshot_dir
+            && !dir.join("bar-pierre-emil.json").exists()
+        {
+            let _ = db.write_bar_snapshots();
+        }
         Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("failed to open in-memory SQLite DB")?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            snapshot_dir: None,
+        };
         db.init()?;
         Ok(db)
     }
@@ -397,6 +407,7 @@ impl Database {
             params![actor_id, event_kind, entity_type, entity_id, payload_str, ts],
         )?;
         let id = self.conn.last_insert_rowid();
+        let _ = self.write_bar_snapshots();
         Ok(EventRecord {
             id,
             actor_id: actor_id.to_string(),
@@ -406,6 +417,23 @@ impl Database {
             payload,
             created_at: ts,
         })
+    }
+
+    /// Writes `bar-<actor>.json` snapshots in place beside the SQLite file so the Omarchy Bar's
+    /// `FileView { watchChanges: true }` updates instantaneously with zero polling.
+    pub fn write_bar_snapshots(&self) -> Result<()> {
+        let Some(ref dir) = self.snapshot_dir else {
+            return Ok(());
+        };
+        for human in ["pierre-emil", "solveig"] {
+            if let Some(actor) = self.get_actor(human)? {
+                let summary = self.build_summary(&actor)?;
+                let json = serde_json::to_string_pretty(&summary)?;
+                let target = dir.join(format!("bar-{human}.json"));
+                std::fs::write(&target, json)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn upsert_pillar(

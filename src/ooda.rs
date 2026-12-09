@@ -426,6 +426,7 @@ impl Database {
             None
         };
 
+        let _ = self.write_bar_snapshots();
         Ok((report, ev))
     }
 

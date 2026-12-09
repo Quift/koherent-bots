@@ -1,0 +1,29 @@
+{
+  "bar.idle": "Koherent",
+  "bar.tooltipIdle": "Koherent — aucune tâche active sélectionnée",
+  "bar.tooltipNow": "Maintenant : %1",
+  "bar.tooltipGates": {
+    "one": "%1 agent attend votre décision",
+    "other": "%1 agents attendent votre décision"
+  },
+  "popup.header": "Koherent Life OS",
+  "popup.nowHeading": "EN COURS",
+  "popup.noFocus": "Aucune tâche active sélectionnée",
+  "popup.gatesHeading": "DÉCISIONS REQUISES",
+  "popup.approve": "Approuver",
+  "popup.openCases": {
+    "one": "%1 dossier ouvert",
+    "other": "%1 dossiers ouverts"
+  },
+  "popup.agentRuns": {
+    "one": "%1 agent actif",
+    "other": "%1 agents actifs"
+  },
+  "popup.docsFresh": "Docs à jour (%1)",
+  "popup.docsStale": {
+    "one": "%1 doc obsolète",
+    "other": "%1 docs obsolètes"
+  },
+  "popup.scanOoda": "Scan OODA",
+  "notify.gateTitle": "Koherent — Décision requise"
+}

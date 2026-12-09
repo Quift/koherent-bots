@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "pierre-emil.koherent",
+  "name": "Koherent",
+  "version": "0.1.0",
+  "author": "pierre-emil",
+  "description": "Active Now focus, OODA document health, and agent human-gate alerts in the Omarchy bar",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Koherent",
+    "description": "Tracks your active Now task and agent human gates",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "centerBegin"
+  }
+}
