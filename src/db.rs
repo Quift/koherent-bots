@@ -1,0 +1,1285 @@
+use crate::models::{
+    Actor, AgentState, Case, CaseFilter, Contract, DocHealthCounts, EventRecord, FreshnessState,
+    Goal, NewCase, Pillar, Priority, Project, Status, SummaryPayload, Task, Visibility,
+};
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+use std::str::FromStr;
+
+pub struct Database {
+    pub(crate) conn: Connection,
+}
+
+#[derive(Debug, Clone)]
+pub enum DbError {
+    NotFound(String),
+    Forbidden(String),
+    Conflict(String),
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(m) => write!(f, "not found: {m}"),
+            Self::Forbidden(m) => write!(f, "forbidden: {m}"),
+            Self::Conflict(m) => write!(f, "conflict: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+pub fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+pub fn slugify(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_dash = false;
+    for ch in input.chars() {
+        let mapped = match ch {
+            'å' | 'ä' | 'à' | 'á' | 'â' | 'Å' | 'Ä' | 'À' | 'Á' | 'Â' => 'a',
+            'ö' | 'ô' | 'ó' | 'Ö' | 'Ô' | 'Ó' => 'o',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'ü' | 'ù' | 'û' | 'Ü' | 'Ù' | 'Û' => 'u',
+            'î' | 'ï' | 'Î' | 'Ï' => 'i',
+            'ç' | 'Ç' => 'c',
+            c if c.is_ascii_alphanumeric() => c.to_ascii_lowercase(),
+            _ => '-',
+        };
+        if mapped == '-' {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_dash = false;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create database directory {}", parent.display())
+            })?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open SQLite database {}", path.display()))?;
+        let db = Self { conn };
+        db.init()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("failed to open in-memory SQLite DB")?;
+        let db = Self { conn };
+        db.init()?;
+        Ok(db)
+    }
+
+    fn init(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS actors (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK(kind IN ('human', 'agent', 'system')),
+                display_name TEXT NOT NULL,
+                oidc_sub TEXT UNIQUE,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id TEXT PRIMARY KEY,
+                actor_id TEXT NOT NULL REFERENCES actors(id),
+                label TEXT NOT NULL,
+                token_blake3 TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS pillars (
+                id TEXT PRIMARY KEY,
+                code TEXT,
+                title TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                owner_id TEXT NOT NULL REFERENCES actors(id),
+                visibility TEXT NOT NULL DEFAULT 'shared' CHECK(visibility IN ('private', 'shared')),
+                body_md TEXT NOT NULL DEFAULT '',
+                vault_path TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS goals (
+                id TEXT PRIMARY KEY,
+                pillar_id TEXT REFERENCES pillars(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('active','waiting','blocked','parked','closed')),
+                status_detail TEXT NOT NULL DEFAULT '',
+                owner_id TEXT NOT NULL REFERENCES actors(id),
+                visibility TEXT NOT NULL DEFAULT 'shared' CHECK(visibility IN ('private', 'shared')),
+                target_date TEXT,
+                body_md TEXT NOT NULL DEFAULT '',
+                vault_path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS contracts (
+                id TEXT PRIMARY KEY,
+                goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL,
+                contract_type TEXT NOT NULL DEFAULT 'frame' CHECK(contract_type IN ('frame','self','external','formal')),
+                title TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('active','waiting','blocked','parked','closed')),
+                status_detail TEXT NOT NULL DEFAULT '',
+                owner_id TEXT NOT NULL REFERENCES actors(id),
+                visibility TEXT NOT NULL DEFAULT 'shared' CHECK(visibility IN ('private', 'shared')),
+                deadline TEXT,
+                body_md TEXT NOT NULL DEFAULT '',
+                vault_path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                contract_id TEXT REFERENCES contracts(id) ON DELETE SET NULL,
+                goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL,
+                pillar_id TEXT REFERENCES pillars(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('active','waiting','blocked','parked','closed')),
+                status_detail TEXT NOT NULL DEFAULT '',
+                priority TEXT NOT NULL DEFAULT 'medium' CHECK(priority IN ('critical','high','medium','low')),
+                owner_id TEXT NOT NULL REFERENCES actors(id),
+                visibility TEXT NOT NULL DEFAULT 'shared' CHECK(visibility IN ('private', 'shared')),
+                deadline TEXT,
+                products_dir TEXT,
+                storage_tier TEXT NOT NULL DEFAULT 'hot' CHECK(storage_tier IN ('hot','server','cold_nas')),
+                body_md TEXT NOT NULL DEFAULT '',
+                vault_path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cases (
+                id TEXT PRIMARY KEY,
+                project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                pillar_id TEXT REFERENCES pillars(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('active','waiting','blocked','parked','closed')),
+                status_detail TEXT NOT NULL DEFAULT '',
+                priority TEXT NOT NULL DEFAULT 'medium' CHECK(priority IN ('critical','high','medium','low')),
+                owner_id TEXT NOT NULL REFERENCES actors(id),
+                assignee_id TEXT NOT NULL REFERENCES actors(id),
+                visibility TEXT NOT NULL DEFAULT 'shared' CHECK(visibility IN ('private', 'shared')),
+                agent_state TEXT NOT NULL DEFAULT 'idle' CHECK(agent_state IN ('idle','queued','running','blocked_on_human','done')),
+                gate_prompt TEXT,
+                workflow_ref TEXT,
+                lock_session TEXT,
+                lock_acquired_at TEXT,
+                is_now INTEGER NOT NULL DEFAULT 0,
+                planned_start TEXT,
+                planned_end TEXT,
+                due_at TEXT,
+                completed_at TEXT,
+                estimated_minutes INTEGER,
+                body_md TEXT NOT NULL DEFAULT '',
+                vault_path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS documents (
+                id TEXT PRIMARY KEY,
+                project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                case_id TEXT REFERENCES cases(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                file_path TEXT NOT NULL UNIQUE,
+                doc_kind TEXT NOT NULL DEFAULT 'deliverable',
+                required INTEGER NOT NULL DEFAULT 1,
+                freshness_state TEXT NOT NULL DEFAULT 'missing' CHECK(freshness_state IN ('missing','fresh','stale')),
+                blake3_hash TEXT,
+                size_bytes INTEGER,
+                max_age_days INTEGER,
+                default_assignee_id TEXT NOT NULL DEFAULT 'hermes' REFERENCES actors(id),
+                workflow_ref TEXT,
+                last_verified_at TEXT,
+                last_modified_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS document_deps (
+                doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                upstream_doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                recorded_upstream_hash TEXT,
+                PRIMARY KEY (doc_id, upstream_doc_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                case_id TEXT REFERENCES cases(id) ON DELETE CASCADE,
+                project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                assignee_id TEXT NOT NULL REFERENCES actors(id),
+                is_now INTEGER NOT NULL DEFAULT 0,
+                planned_start TEXT,
+                planned_end TEXT,
+                due_at TEXT,
+                completed_at TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                ooda_doc_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id TEXT NOT NULL,
+                event_kind TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status);
+            CREATE INDEX IF NOT EXISTS idx_cases_assignee ON cases(assignee_id);
+            CREATE INDEX IF NOT EXISTS idx_cases_project ON cases(project_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_case ON tasks(case_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_ooda_doc ON tasks(ooda_doc_id);
+            ",
+        )?;
+        self.seed_default_actors()?;
+        Ok(())
+    }
+
+    fn seed_default_actors(&self) -> Result<()> {
+        let ts = now_iso();
+        let defaults = [
+            ("pierre-emil", "human", "Pierre-Emil"),
+            ("solveig", "human", "Solveig"),
+            ("hermes", "agent", "Hermes Agent"),
+            ("claude-code", "agent", "Claude Code"),
+            ("gemini", "agent", "Gemini CLI"),
+            ("system", "system", "Koherent OODA Engine"),
+        ];
+        for (id, kind, name) in defaults {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO actors (id, kind, display_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![id, kind, name, ts],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn ensure_actor(&self, id: &str, kind: &str, display_name: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO actors (id, kind, display_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, kind, display_name, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_actor(&self, id: &str) -> Result<Option<Actor>> {
+        self.conn
+            .query_row(
+                "SELECT id, kind, display_name, oidc_sub, created_at FROM actors WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(Actor {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        display_name: row.get(2)?,
+                        oidc_sub: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Creates a new bearer API token (`koh_<hex>`) for `actor_id`, storing only its BLAKE3 hash.
+    pub fn create_api_token(&self, actor_id: &str, label: &str) -> Result<(String, String)> {
+        if self.get_actor(actor_id)?.is_none() {
+            bail!(DbError::NotFound(format!("actor '{actor_id}'")));
+        }
+        let mut raw_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut raw_bytes);
+        let mut hex = String::with_capacity(48);
+        for b in raw_bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let raw_token = format!("koh_{hex}");
+        let token_id = format!("tok_{}", &hex[..12]);
+        let digest = blake3::hash(raw_token.as_bytes()).to_hex().to_string();
+        self.conn.execute(
+            "INSERT INTO api_tokens (id, actor_id, label, token_blake3, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![token_id, actor_id, label, digest, now_iso()],
+        )?;
+        Ok((token_id, raw_token))
+    }
+
+    pub fn authenticate_token(&self, raw_token: &str) -> Result<Option<Actor>> {
+        let digest = blake3::hash(raw_token.trim().as_bytes())
+            .to_hex()
+            .to_string();
+        self.conn
+            .query_row(
+                "SELECT a.id, a.kind, a.display_name, a.oidc_sub, a.created_at
+                 FROM api_tokens t
+                 JOIN actors a ON a.id = t.actor_id
+                 WHERE t.token_blake3 = ?1 AND t.revoked_at IS NULL",
+                params![digest],
+                |row| {
+                    Ok(Actor {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        display_name: row.get(2)?,
+                        oidc_sub: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Privacy enforcement: `private` items are visible only to their owner, their explicit assignee, or `system`.
+    pub fn can_view(
+        viewer: &Actor,
+        owner_id: &str,
+        visibility: Visibility,
+        assignee_id: Option<&str>,
+    ) -> bool {
+        if visibility == Visibility::Shared || viewer.kind == "system" {
+            return true;
+        }
+        if viewer.id == owner_id {
+            return true;
+        }
+        if let Some(a) = assignee_id
+            && viewer.id == a
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn record_event(
+        &self,
+        actor_id: &str,
+        event_kind: &str,
+        entity_type: &str,
+        entity_id: &str,
+        payload: serde_json::Value,
+    ) -> Result<EventRecord> {
+        let ts = now_iso();
+        let payload_str = serde_json::to_string(&payload)?;
+        self.conn.execute(
+            "INSERT INTO events (actor_id, event_kind, entity_type, entity_id, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![actor_id, event_kind, entity_type, entity_id, payload_str, ts],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(EventRecord {
+            id,
+            actor_id: actor_id.to_string(),
+            event_kind: event_kind.to_string(),
+            entity_type: entity_type.to_string(),
+            entity_id: entity_id.to_string(),
+            payload,
+            created_at: ts,
+        })
+    }
+
+    pub fn upsert_pillar(
+        &self,
+        p: &Pillar,
+        body_md: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pillars (id, code, title, domain, owner_id, visibility, body_md, vault_path, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                code = excluded.code,
+                title = excluded.title,
+                domain = excluded.domain,
+                owner_id = excluded.owner_id,
+                visibility = excluded.visibility,
+                body_md = excluded.body_md,
+                vault_path = excluded.vault_path,
+                updated_at = excluded.updated_at",
+            params![
+                p.id,
+                p.code,
+                p.title,
+                p.domain,
+                p.owner_id,
+                p.visibility.as_str(),
+                body_md,
+                p.vault_path,
+                p.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_goal(&self, g: &Goal, body_md: &str) -> Result<()> {
+        let pillar_id = self.existing_id("pillars", g.pillar_id.as_deref())?;
+        self.conn.execute(
+            "INSERT INTO goals (id, pillar_id, title, status, status_detail, owner_id, visibility, target_date, body_md, vault_path, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                pillar_id = COALESCE(excluded.pillar_id, goals.pillar_id),
+                title = excluded.title,
+                status = excluded.status,
+                status_detail = excluded.status_detail,
+                owner_id = excluded.owner_id,
+                visibility = excluded.visibility,
+                target_date = excluded.target_date,
+                body_md = excluded.body_md,
+                vault_path = excluded.vault_path,
+                updated_at = excluded.updated_at",
+            params![
+                g.id,
+                pillar_id,
+                g.title,
+                g.status.as_str(),
+                g.status_detail,
+                g.owner_id,
+                g.visibility.as_str(),
+                g.target_date,
+                body_md,
+                g.vault_path,
+                g.created_at,
+                g.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_contract(&self, c: &Contract, body_md: &str) -> Result<()> {
+        let goal_id = self.existing_id("goals", c.goal_id.as_deref())?;
+        self.conn.execute(
+            "INSERT INTO contracts (id, goal_id, contract_type, title, status, status_detail, owner_id, visibility, deadline, body_md, vault_path, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                goal_id = COALESCE(excluded.goal_id, contracts.goal_id),
+                contract_type = excluded.contract_type,
+                title = excluded.title,
+                status = excluded.status,
+                status_detail = excluded.status_detail,
+                owner_id = excluded.owner_id,
+                visibility = excluded.visibility,
+                deadline = excluded.deadline,
+                body_md = excluded.body_md,
+                vault_path = excluded.vault_path,
+                updated_at = excluded.updated_at",
+            params![
+                c.id,
+                goal_id,
+                c.contract_type,
+                c.title,
+                c.status.as_str(),
+                c.status_detail,
+                c.owner_id,
+                c.visibility.as_str(),
+                c.deadline,
+                body_md,
+                c.vault_path,
+                c.created_at,
+                c.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_project(&self, p: &Project, body_md: &str) -> Result<()> {
+        let contract_id = self.existing_id("contracts", p.contract_id.as_deref())?;
+        let goal_id = self.existing_id("goals", p.goal_id.as_deref())?;
+        let pillar_id = self.existing_id("pillars", p.pillar_id.as_deref())?;
+        self.conn.execute(
+            "INSERT INTO projects (id, contract_id, goal_id, pillar_id, title, status, status_detail, priority, owner_id, visibility, deadline, products_dir, storage_tier, body_md, vault_path, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(id) DO UPDATE SET
+                contract_id = COALESCE(excluded.contract_id, projects.contract_id),
+                goal_id = COALESCE(excluded.goal_id, projects.goal_id),
+                pillar_id = COALESCE(excluded.pillar_id, projects.pillar_id),
+                title = excluded.title,
+                status = excluded.status,
+                status_detail = excluded.status_detail,
+                priority = excluded.priority,
+                owner_id = excluded.owner_id,
+                visibility = excluded.visibility,
+                deadline = excluded.deadline,
+                products_dir = COALESCE(excluded.products_dir, projects.products_dir),
+                body_md = excluded.body_md,
+                vault_path = excluded.vault_path,
+                updated_at = excluded.updated_at",
+            params![
+                p.id,
+                contract_id,
+                goal_id,
+                pillar_id,
+                p.title,
+                p.status.as_str(),
+                p.status_detail,
+                p.priority.as_str(),
+                p.owner_id,
+                p.visibility.as_str(),
+                p.deadline,
+                p.products_dir,
+                p.storage_tier,
+                body_md,
+                p.vault_path,
+                p.created_at,
+                p.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_projects(&self, viewer: &Actor) -> Result<Vec<Project>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, contract_id, goal_id, pillar_id, title, status, status_detail, priority,
+                    owner_id, visibility, deadline, products_dir, storage_tier, vault_path, created_at, updated_at
+             FROM projects
+             ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, title ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let status_s: String = row.get(5)?;
+            let prio_s: String = row.get(7)?;
+            let vis_s: String = row.get(9)?;
+            Ok(Project {
+                id: row.get(0)?,
+                contract_id: row.get(1)?,
+                goal_id: row.get(2)?,
+                pillar_id: row.get(3)?,
+                title: row.get(4)?,
+                status: Status::from_str(&status_s).unwrap_or(Status::Active),
+                status_detail: row.get(6)?,
+                priority: Priority::from_str(&prio_s).unwrap_or(Priority::Medium),
+                owner_id: row.get(8)?,
+                visibility: Visibility::from_str(&vis_s).unwrap_or(Visibility::Shared),
+                deadline: row.get(10)?,
+                products_dir: row.get(11)?,
+                storage_tier: row.get(12)?,
+                vault_path: row.get(13)?,
+                created_at: row.get(14)?,
+                updated_at: row.get(15)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let p = r?;
+            if Self::can_view(viewer, &p.owner_id, p.visibility, None) {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn existing_id(&self, table: &str, candidate: Option<&str>) -> Result<Option<String>> {
+        let Some(id) = candidate else {
+            return Ok(None);
+        };
+        let sql = format!("SELECT id FROM {table} WHERE id = ?1");
+        let found: Option<String> = self
+            .conn
+            .query_row(&sql, params![id], |r| r.get(0))
+            .optional()?;
+        Ok(found)
+    }
+
+    pub fn create_case(&self, actor: &Actor, input: NewCase) -> Result<(Case, EventRecord)> {
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let id = match input.id {
+            Some(explicit) if !explicit.trim().is_empty() => explicit,
+            _ => format!("{today}-{}", slugify(&input.title)),
+        };
+        let ts = now_iso();
+        let project_id = self.existing_id("projects", input.project_id.as_deref())?;
+        let pillar_id = self.existing_id("pillars", input.pillar_id.as_deref())?;
+        let assignee_actor = self
+            .get_actor(&input.assignee_id)?
+            .ok_or_else(|| DbError::NotFound(format!("assignee '{}'", input.assignee_id)))?;
+        let agent_state = if assignee_actor.kind == "agent" && input.status == Status::Active {
+            AgentState::Queued
+        } else {
+            AgentState::Idle
+        };
+
+        self.conn.execute(
+            "INSERT INTO cases (
+                id, project_id, pillar_id, title, status, status_detail, priority,
+                owner_id, assignee_id, visibility, agent_state, workflow_ref,
+                planned_start, planned_end, due_at, estimated_minutes, body_md, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                id,
+                project_id,
+                pillar_id,
+                input.title,
+                input.status.as_str(),
+                input.status_detail,
+                input.priority.as_str(),
+                input.owner_id,
+                input.assignee_id,
+                input.visibility.as_str(),
+                agent_state.as_str(),
+                input.workflow_ref,
+                input.planned_start,
+                input.planned_end,
+                input.due_at,
+                input.estimated_minutes,
+                input.body_md,
+                ts,
+                ts
+            ],
+        )?;
+        let case = self.get_case_unchecked(&id)?;
+        let ev = self.record_event(
+            &actor.id,
+            "case.created",
+            "case",
+            &id,
+            serde_json::json!({ "title": case.title, "assignee_id": case.assignee_id }),
+        )?;
+        Ok((case, ev))
+    }
+
+    pub fn upsert_imported_case(&self, c: &Case) -> Result<()> {
+        let project_id = self.existing_id("projects", c.project_id.as_deref())?;
+        let pillar_id = self.existing_id("pillars", c.pillar_id.as_deref())?;
+        self.conn.execute(
+            "INSERT INTO cases (
+                id, project_id, pillar_id, title, status, status_detail, priority,
+                owner_id, assignee_id, visibility, agent_state, gate_prompt, workflow_ref,
+                lock_session, lock_acquired_at, is_now, planned_start, planned_end, due_at,
+                completed_at, estimated_minutes, body_md, vault_path, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24, ?25
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                project_id = COALESCE(excluded.project_id, cases.project_id),
+                pillar_id = COALESCE(excluded.pillar_id, cases.pillar_id),
+                title = excluded.title,
+                status = excluded.status,
+                status_detail = excluded.status_detail,
+                priority = excluded.priority,
+                owner_id = excluded.owner_id,
+                visibility = excluded.visibility,
+                body_md = excluded.body_md,
+                vault_path = excluded.vault_path,
+                updated_at = excluded.updated_at",
+            params![
+                c.id,
+                project_id,
+                pillar_id,
+                c.title,
+                c.status.as_str(),
+                c.status_detail,
+                c.priority.as_str(),
+                c.owner_id,
+                c.assignee_id,
+                c.visibility.as_str(),
+                c.agent_state.as_str(),
+                c.gate_prompt,
+                c.workflow_ref,
+                c.lock_session,
+                c.lock_acquired_at,
+                i64::from(c.is_now),
+                c.planned_start,
+                c.planned_end,
+                c.due_at,
+                c.completed_at,
+                c.estimated_minutes,
+                c.body_md,
+                c.vault_path,
+                c.created_at,
+                c.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn map_case_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Case> {
+        let status_s: String = row.get(4)?;
+        let prio_s: String = row.get(6)?;
+        let vis_s: String = row.get(9)?;
+        let agent_s: String = row.get(10)?;
+        let is_now_i: i64 = row.get(15)?;
+        Ok(Case {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            pillar_id: row.get(2)?,
+            title: row.get(3)?,
+            status: Status::from_str(&status_s).unwrap_or(Status::Active),
+            status_detail: row.get(5)?,
+            priority: Priority::from_str(&prio_s).unwrap_or(Priority::Medium),
+            owner_id: row.get(7)?,
+            assignee_id: row.get(8)?,
+            visibility: Visibility::from_str(&vis_s).unwrap_or(Visibility::Shared),
+            agent_state: AgentState::from_str(&agent_s).unwrap_or(AgentState::Idle),
+            gate_prompt: row.get(11)?,
+            workflow_ref: row.get(12)?,
+            lock_session: row.get(13)?,
+            lock_acquired_at: row.get(14)?,
+            is_now: is_now_i != 0,
+            planned_start: row.get(16)?,
+            planned_end: row.get(17)?,
+            due_at: row.get(18)?,
+            completed_at: row.get(19)?,
+            estimated_minutes: row.get(20)?,
+            body_md: row.get(21)?,
+            vault_path: row.get(22)?,
+            created_at: row.get(23)?,
+            updated_at: row.get(24)?,
+        })
+    }
+
+    const CASE_SELECT: &'static str = "
+        SELECT id, project_id, pillar_id, title, status, status_detail, priority,
+               owner_id, assignee_id, visibility, agent_state, gate_prompt, workflow_ref,
+               lock_session, lock_acquired_at, is_now, planned_start, planned_end, due_at,
+               completed_at, estimated_minutes, body_md, vault_path, created_at, updated_at
+        FROM cases
+    ";
+
+    pub(crate) fn get_case_unchecked(&self, id: &str) -> Result<Case> {
+        let sql = format!("{} WHERE id = ?1", Self::CASE_SELECT);
+        self.conn
+            .query_row(&sql, params![id], Self::map_case_row)
+            .optional()?
+            .ok_or_else(|| anyhow::Error::new(DbError::NotFound(format!("case '{id}'"))))
+    }
+
+    pub fn get_case(&self, viewer: &Actor, id: &str) -> Result<Case> {
+        let c = self.get_case_unchecked(id)?;
+        if !Self::can_view(viewer, &c.owner_id, c.visibility, Some(&c.assignee_id)) {
+            bail!(DbError::Forbidden(format!("case '{id}' is private")));
+        }
+        Ok(c)
+    }
+
+    pub fn list_cases(&self, viewer: &Actor, filter: &CaseFilter) -> Result<Vec<Case>> {
+        let sql = format!(
+            "{} ORDER BY is_now DESC,
+                CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
+                updated_at DESC, title ASC",
+            Self::CASE_SELECT
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::map_case_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let c = r?;
+            if !Self::can_view(viewer, &c.owner_id, c.visibility, Some(&c.assignee_id)) {
+                continue;
+            }
+            if !filter.include_closed && filter.status.is_none() && c.status == Status::Closed {
+                continue;
+            }
+            if let Some(st) = filter.status
+                && c.status != st
+            {
+                continue;
+            }
+            if let Some(ref a) = filter.assignee_id
+                && &c.assignee_id != a
+            {
+                continue;
+            }
+            if let Some(ref p) = filter.project_id
+                && c.project_id.as_ref() != Some(p)
+            {
+                continue;
+            }
+            if let Some(ag) = filter.agent_state
+                && c.agent_state != ag
+            {
+                continue;
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
+    /// Sets `case_id` as the single active "Now" item for `actor` (clearing previous `is_now` for that actor).
+    pub fn set_now_case(&self, actor: &Actor, case_id: &str) -> Result<(Case, EventRecord)> {
+        let existing = self.get_case(actor, case_id)?;
+        if existing.status == Status::Closed {
+            bail!(DbError::Conflict(format!("cannot focus closed case '{case_id}'")));
+        }
+        let ts = now_iso();
+        self.conn.execute(
+            "UPDATE cases SET is_now = 0, updated_at = ?1 WHERE assignee_id = ?2 AND is_now = 1",
+            params![ts, actor.id],
+        )?;
+        self.conn.execute(
+            "UPDATE cases SET is_now = 1, assignee_id = ?1, status = 'active', updated_at = ?2 WHERE id = ?3",
+            params![actor.id, ts, case_id],
+        )?;
+        let updated = self.get_case_unchecked(case_id)?;
+        let ev = self.record_event(
+            &actor.id,
+            "case.now_set",
+            "case",
+            case_id,
+            serde_json::json!({ "title": updated.title }),
+        )?;
+        Ok((updated, ev))
+    }
+
+    /// Atomically locks a case for an agent/human session (`utvecklingsetapp` lock rule).
+    pub fn claim_case(
+        &self,
+        actor: &Actor,
+        case_id: &str,
+        session_id: &str,
+    ) -> Result<(Case, EventRecord)> {
+        let current = self.get_case(actor, case_id)?;
+        if current.status == Status::Closed {
+            bail!(DbError::Conflict(format!("case '{case_id}' is already closed")));
+        }
+        if let Some(ref holder) = current.lock_session
+            && holder != session_id
+        {
+            bail!(DbError::Conflict(format!(
+                "case '{case_id}' is already locked by session '{holder}'"
+            )));
+        }
+        let ts = now_iso();
+        let agent_state = if actor.kind == "agent" {
+            AgentState::Running
+        } else {
+            AgentState::Idle
+        };
+        let detail = format!("{session_id} ({})", actor.id);
+        let changed = self.conn.execute(
+            "UPDATE cases
+             SET lock_session = ?1,
+                 lock_acquired_at = ?2,
+                 assignee_id = ?3,
+                 status = 'active',
+                 status_detail = ?4,
+                 agent_state = ?5,
+                 updated_at = ?2
+             WHERE id = ?6 AND (lock_session IS NULL OR lock_session = ?1)",
+            params![
+                session_id,
+                ts,
+                actor.id,
+                detail,
+                agent_state.as_str(),
+                case_id
+            ],
+        )?;
+        if changed == 0 {
+            bail!(DbError::Conflict(format!(
+                "case '{case_id}' lock race lost"
+            )));
+        }
+        let updated = self.get_case_unchecked(case_id)?;
+        let ev = self.record_event(
+            &actor.id,
+            "case.claimed",
+            "case",
+            case_id,
+            serde_json::json!({ "session_id": session_id, "title": updated.title }),
+        )?;
+        Ok((updated, ev))
+    }
+
+    /// Agent hits a human decision gate: moves case to `blocked` + `blocked_on_human` and hands ball to `human_owner`.
+    pub fn open_human_gate(
+        &self,
+        actor: &Actor,
+        case_id: &str,
+        prompt: &str,
+        target_human: Option<&str>,
+    ) -> Result<(Case, EventRecord)> {
+        let current = self.get_case(actor, case_id)?;
+        let human_id = target_human.unwrap_or(&current.owner_id);
+        let ts = now_iso();
+        self.conn.execute(
+            "UPDATE cases
+             SET status = 'blocked',
+                 status_detail = ?1,
+                 agent_state = 'blocked_on_human',
+                 gate_prompt = ?1,
+                 assignee_id = ?2,
+                 lock_session = NULL,
+                 lock_acquired_at = NULL,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![prompt, human_id, ts, case_id],
+        )?;
+        let updated = self.get_case_unchecked(case_id)?;
+        let ev = self.record_event(
+            &actor.id,
+            "case.gate_opened",
+            "case",
+            case_id,
+            serde_json::json!({
+                "title": updated.title,
+                "gate_prompt": prompt,
+                "target_human": human_id
+            }),
+        )?;
+        Ok((updated, ev))
+    }
+
+    /// Human resolves an open gate, handing the case back to `next_assignee` (default `hermes`).
+    pub fn resolve_human_gate(
+        &self,
+        actor: &Actor,
+        case_id: &str,
+        decision: &str,
+        next_assignee: &str,
+    ) -> Result<(Case, EventRecord)> {
+        let _ = self.get_case(actor, case_id)?;
+        let target = self
+            .get_actor(next_assignee)?
+            .ok_or_else(|| DbError::NotFound(format!("actor '{next_assignee}'")))?;
+        let next_agent_state = if target.kind == "agent" {
+            AgentState::Queued
+        } else {
+            AgentState::Idle
+        };
+        let ts = now_iso();
+        let detail = format!("Gate resolved by {}: {decision}", actor.id);
+        self.conn.execute(
+            "UPDATE cases
+             SET status = 'active',
+                 status_detail = ?1,
+                 agent_state = ?2,
+                 gate_prompt = NULL,
+                 assignee_id = ?3,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![detail, next_agent_state.as_str(), next_assignee, ts, case_id],
+        )?;
+        let updated = self.get_case_unchecked(case_id)?;
+        let ev = self.record_event(
+            &actor.id,
+            "case.gate_resolved",
+            "case",
+            case_id,
+            serde_json::json!({
+                "title": updated.title,
+                "decision": decision,
+                "next_assignee": next_assignee
+            }),
+        )?;
+        Ok((updated, ev))
+    }
+
+    pub fn close_case(
+        &self,
+        actor: &Actor,
+        case_id: &str,
+        outcome_detail: &str,
+    ) -> Result<(Case, EventRecord)> {
+        let _ = self.get_case(actor, case_id)?;
+        let ts = now_iso();
+        self.conn.execute(
+            "UPDATE cases
+             SET status = 'closed',
+                 status_detail = ?1,
+                 agent_state = 'done',
+                 gate_prompt = NULL,
+                 lock_session = NULL,
+                 lock_acquired_at = NULL,
+                 is_now = 0,
+                 completed_at = ?2,
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![outcome_detail, ts, case_id],
+        )?;
+        let updated = self.get_case_unchecked(case_id)?;
+        let ev = self.record_event(
+            &actor.id,
+            "case.closed",
+            "case",
+            case_id,
+            serde_json::json!({ "title": updated.title, "outcome": outcome_detail }),
+        )?;
+        Ok((updated, ev))
+    }
+
+    pub fn upsert_task(&self, t: &Task) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO tasks (
+                id, case_id, project_id, title, done, assignee_id, is_now,
+                planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                done = excluded.done,
+                completed_at = COALESCE(excluded.completed_at, tasks.completed_at),
+                sort_order = excluded.sort_order,
+                updated_at = excluded.updated_at",
+            params![
+                t.id,
+                t.case_id,
+                t.project_id,
+                t.title,
+                i64::from(t.done),
+                t.assignee_id,
+                i64::from(t.is_now),
+                t.planned_start,
+                t.planned_end,
+                t.due_at,
+                t.completed_at,
+                t.sort_order,
+                t.ooda_doc_id,
+                t.created_at,
+                t.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_task(
+        &self,
+        actor: &Actor,
+        case_id: Option<&str>,
+        project_id: Option<&str>,
+        title: &str,
+        assignee_id: &str,
+    ) -> Result<(Task, EventRecord)> {
+        if let Some(cid) = case_id {
+            let _ = self.get_case(actor, cid)?;
+        }
+        let ts = now_iso();
+        let mut rnd = [0u8; 4];
+        OsRng.fill_bytes(&mut rnd);
+        let id = format!(
+            "tsk_{}_{:02x}{:02x}{:02x}{:02x}",
+            slugify(title).chars().take(24).collect::<String>(),
+            rnd[0],
+            rnd[1],
+            rnd[2],
+            rnd[3]
+        );
+        let task = Task {
+            id: id.clone(),
+            case_id: case_id.map(str::to_string),
+            project_id: project_id.map(str::to_string),
+            title: title.to_string(),
+            done: false,
+            assignee_id: assignee_id.to_string(),
+            is_now: false,
+            planned_start: None,
+            planned_end: None,
+            due_at: None,
+            completed_at: None,
+            sort_order: 0,
+            ooda_doc_id: None,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        self.upsert_task(&task)?;
+        let ev = self.record_event(
+            &actor.id,
+            "task.created",
+            "task",
+            &id,
+            serde_json::json!({ "title": title, "case_id": case_id }),
+        )?;
+        Ok((task, ev))
+    }
+
+    fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+        let done_i: i64 = row.get(4)?;
+        let now_i: i64 = row.get(6)?;
+        Ok(Task {
+            id: row.get(0)?,
+            case_id: row.get(1)?,
+            project_id: row.get(2)?,
+            title: row.get(3)?,
+            done: done_i != 0,
+            assignee_id: row.get(5)?,
+            is_now: now_i != 0,
+            planned_start: row.get(7)?,
+            planned_end: row.get(8)?,
+            due_at: row.get(9)?,
+            completed_at: row.get(10)?,
+            sort_order: row.get(11)?,
+            ooda_doc_id: row.get(12)?,
+            created_at: row.get(13)?,
+            updated_at: row.get(14)?,
+        })
+    }
+
+    pub fn list_tasks_for_case(&self, viewer: &Actor, case_id: &str) -> Result<Vec<Task>> {
+        let _ = self.get_case(viewer, case_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, case_id, project_id, title, done, assignee_id, is_now,
+                    planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
+                    created_at, updated_at
+             FROM tasks
+             WHERE case_id = ?1
+             ORDER BY sort_order ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![case_id], Self::map_task_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn list_open_ooda_tasks(&self) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, case_id, project_id, title, done, assignee_id, is_now,
+                    planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
+                    created_at, updated_at
+             FROM tasks
+             WHERE ooda_doc_id IS NOT NULL AND done = 0
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], Self::map_task_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn toggle_task(&self, actor: &Actor, task_id: &str) -> Result<(Task, EventRecord)> {
+        let current: Task = self
+            .conn
+            .query_row(
+                "SELECT id, case_id, project_id, title, done, assignee_id, is_now,
+                        planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
+                        created_at, updated_at
+                 FROM tasks WHERE id = ?1",
+                params![task_id],
+                Self::map_task_row,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("task '{task_id}'")))?;
+
+        if let Some(ref cid) = current.case_id {
+            let _ = self.get_case(actor, cid)?;
+        }
+
+        let new_done = !current.done;
+        let ts = now_iso();
+        let completed_at = if new_done { Some(ts.clone()) } else { None };
+        self.conn.execute(
+            "UPDATE tasks SET done = ?1, completed_at = ?2, updated_at = ?3 WHERE id = ?4",
+            params![i64::from(new_done), completed_at, ts, task_id],
+        )?;
+        let updated: Task = self.conn.query_row(
+            "SELECT id, case_id, project_id, title, done, assignee_id, is_now,
+                    planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
+                    created_at, updated_at
+             FROM tasks WHERE id = ?1",
+            params![task_id],
+            Self::map_task_row,
+        )?;
+        let ev = self.record_event(
+            &actor.id,
+            "task.toggled",
+            "task",
+            task_id,
+            serde_json::json!({ "title": updated.title, "done": updated.done }),
+        )?;
+        Ok((updated, ev))
+    }
+
+    /// Builds the single-request dashboard/bar payload for `viewer`.
+    pub fn build_summary(&self, viewer: &Actor) -> Result<SummaryPayload> {
+        let all_open = self.list_cases(viewer, &CaseFilter::default())?;
+        let now_case = all_open
+            .iter()
+            .find(|c| c.is_now && c.assignee_id == viewer.id)
+            .cloned()
+            .or_else(|| {
+                all_open
+                    .iter()
+                    .find(|c| c.status == Status::Active && c.assignee_id == viewer.id)
+                    .cloned()
+            });
+
+        let now_case_tasks = if let Some(ref nc) = now_case {
+            self.list_tasks_for_case(viewer, &nc.id)?
+        } else {
+            Vec::new()
+        };
+
+        let today_prefix = Utc::now().format("%Y-%m-%d").to_string();
+        let human_gates = all_open
+            .iter()
+            .filter(|c| c.agent_state == AgentState::BlockedOnHuman)
+            .cloned()
+            .collect();
+        let active_agent_runs = all_open
+            .iter()
+            .filter(|c| c.agent_state == AgentState::Running || c.agent_state == AgentState::Queued)
+            .cloned()
+            .collect();
+        let today_scheduled_cases = all_open
+            .iter()
+            .filter(|c| {
+                c.planned_start
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(&today_prefix))
+                    || c.due_at
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with(&today_prefix))
+            })
+            .cloned()
+            .collect();
+
+        let mut doc_health = DocHealthCounts::default();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT freshness_state, COUNT(*) FROM documents GROUP BY freshness_state")?;
+        let counts = stmt.query_map([], |row| {
+            let st: String = row.get(0)?;
+            let cnt: usize = row.get(1)?;
+            Ok((st, cnt))
+        })?;
+        for row in counts {
+            let (st, cnt) = row?;
+            doc_health.total += cnt;
+            match FreshnessState::from_str(&st).unwrap_or(FreshnessState::Missing) {
+                FreshnessState::Fresh => doc_health.fresh += cnt,
+                FreshnessState::Stale => doc_health.stale += cnt,
+                FreshnessState::Missing => doc_health.missing += cnt,
+            }
+        }
+
+        Ok(SummaryPayload {
+            actor_id: viewer.id.clone(),
+            now_case,
+            now_case_tasks,
+            open_cases_count: all_open
+                .iter()
+                .filter(|c| c.assignee_id == viewer.id || c.owner_id == viewer.id)
+                .count(),
+            human_gates,
+            active_agent_runs,
+            today_scheduled_cases,
+            doc_health,
+        })
+    }
+}

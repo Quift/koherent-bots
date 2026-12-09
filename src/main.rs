@@ -1,0 +1,638 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use koherent::db::Database;
+use koherent::models::{AgentState, CaseFilter, NewCase, Priority, Status, Visibility};
+use koherent::ooda::NewDocument;
+use koherent::server::{AppState, build_router};
+use koherent::vault::import_vault;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn default_db_path() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("koherent/koherent.db")
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "koherent",
+    version,
+    about = "Koherent Bots — Local-first Human & Agentic Life OS Engine (work.koherent.se)"
+)]
+struct Cli {
+    /// Path to SQLite database
+    #[arg(long, env = "KOHERENT_DB", default_value_os_t = default_db_path())]
+    db: PathBuf,
+
+    /// Actor executing the command (pierre-emil, solveig, hermes, claude-code, ...)
+    #[arg(long, env = "KOHERENT_ACTOR", default_value = "pierre-emil")]
+    actor: String,
+
+    /// Emit machine-readable JSON output for agents and scripts
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Show active "Now" focus, human gates, active agent runs, and document health
+    Summary,
+
+    /// List open cases (filtered by status, assignee, project, or agent_state)
+    Cases {
+        #[arg(long)]
+        status: Option<Status>,
+        #[arg(long)]
+        assignee: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        agent_state: Option<AgentState>,
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Show details and tasks for a single case
+    Show { case_id: String },
+
+    /// Add a new case (or assign directly to hermes/solveig/pierre-emil)
+    Add {
+        title: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        pillar: Option<String>,
+        #[arg(long, default_value = "medium")]
+        priority: Priority,
+        #[arg(long)]
+        assignee: Option<String>,
+        #[arg(long, default_value = "shared")]
+        visibility: Visibility,
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        planned_start: Option<String>,
+        #[arg(long)]
+        planned_end: Option<String>,
+        #[arg(long)]
+        due: Option<String>,
+        #[arg(long)]
+        minutes: Option<i64>,
+        #[arg(long, default_value = "")]
+        body: String,
+    },
+
+    /// Set a case as your single active "Now" focus item (for the Omarchy Bar)
+    Now { case_id: String },
+
+    /// Atomically claim/lock a case for an agent or work session
+    Claim {
+        case_id: String,
+        #[arg(long)]
+        session: String,
+    },
+
+    /// Open a human decision gate (transitions case to blocked_on_human)
+    Gate {
+        case_id: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        human: Option<String>,
+    },
+
+    /// Resolve an open human gate and hand back to an agent or human
+    ResolveGate {
+        case_id: String,
+        #[arg(long)]
+        decision: String,
+        #[arg(long, default_value = "hermes")]
+        next_assignee: String,
+    },
+
+    /// Close a case with an outcome note
+    Close {
+        case_id: String,
+        #[arg(long, default_value = "done")]
+        outcome: String,
+    },
+
+    /// Manage tasks (checkbox items) inside cases
+    Task {
+        #[command(subcommand)]
+        action: TaskCommands,
+    },
+
+    /// Manage Document Manifests & upstream dependencies
+    Doc {
+        #[command(subcommand)]
+        action: DocCommands,
+    },
+
+    /// Run OODA loop inspections across registered documents and projects
+    Ooda {
+        #[command(subcommand)]
+        action: OodaCommands,
+    },
+
+    /// Manage Bearer API tokens for Omarchy Bar, CLI, and Hermes agents
+    Token {
+        #[command(subcommand)]
+        action: TokenCommands,
+    },
+
+    /// Non-destructively import Pillars, Goals, Contracts, Projects, Cases & Tasks from Vault
+    ImportVault {
+        #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        vault_dir: PathBuf,
+    },
+
+    /// Run the HTTP REST + SSE daemon (koherentd)
+    Serve {
+        #[arg(long, env = "KOHERENT_BIND", default_value = "127.0.0.1:8787")]
+        bind: String,
+        /// Optional dev-only fallback actor on 127.0.0.1 when no Bearer token is supplied
+        #[arg(long)]
+        allow_local_dev: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskCommands {
+    Add {
+        case_id: String,
+        title: String,
+        #[arg(long)]
+        assignee: Option<String>,
+    },
+    Toggle {
+        task_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DocCommands {
+    Register {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long, default_value = "deliverable")]
+        kind: String,
+        #[arg(long, default_value = "hermes")]
+        assignee: String,
+        #[arg(long)]
+        max_age_days: Option<i64>,
+        #[arg(long)]
+        workflow: Option<String>,
+    },
+    Depend {
+        doc_id: String,
+        #[arg(long)]
+        on: String,
+    },
+    Verify {
+        doc_id: String,
+    },
+    List {
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum OodaCommands {
+    /// Scan all registered documents for missing files, upstream BLAKE3 drift, or expired freshness
+    Scan,
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenCommands {
+    Create {
+        #[arg(long)]
+        for_actor: String,
+        #[arg(long, default_value = "default")]
+        label: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    if let Commands::Serve {
+        bind,
+        allow_local_dev,
+    } = cli.command
+    {
+        // Ensure DB exists and schema is migrated before accepting connections.
+        let _ = Database::open(&cli.db)?;
+        let state = Arc::new(AppState::new(cli.db.clone(), allow_local_dev));
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind(&bind)
+            .await
+            .with_context(|| format!("failed to bind {bind}"))?;
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::json!({ "ok": true, "listening": bind, "db": cli.db })
+            );
+        } else {
+            println!("koherentd listening on http://{bind} (db: {})", cli.db.display());
+        }
+        axum::serve(listener, app).await?;
+        return Ok(());
+    }
+
+    let db = Database::open(&cli.db)?;
+    db.ensure_actor(&cli.actor, "human", &cli.actor)?;
+    let actor = db
+        .get_actor(&cli.actor)?
+        .context("failed to resolve active actor")?;
+
+    match cli.command {
+        Commands::Summary => {
+            let s = db.build_summary(&actor)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                println!("=== Koherent Summary ({}) ===", s.actor_id);
+                if let Some(ref nc) = s.now_case {
+                    println!("NOW: [{}] {} ({})", nc.priority, nc.title, nc.id);
+                    for t in &s.now_case_tasks {
+                        let box_ch = if t.done { "x" } else { " " };
+                        println!("   - [{box_ch}] {} ({})", t.title, t.id);
+                    }
+                } else {
+                    println!("NOW: (none selected — use `koherent now <case_id>`)");
+                }
+                println!(
+                    "Open cases: {} | Human gates: {} | Agent runs: {} | Docs: {} fresh / {} stale / {} missing",
+                    s.open_cases_count,
+                    s.human_gates.len(),
+                    s.active_agent_runs.len(),
+                    s.doc_health.fresh,
+                    s.doc_health.stale,
+                    s.doc_health.missing
+                );
+                for g in &s.human_gates {
+                    println!(
+                        "  ! GATE [{}]: {}",
+                        g.id,
+                        g.gate_prompt.as_deref().unwrap_or(&g.status_detail)
+                    );
+                }
+            }
+        }
+        Commands::Cases {
+            status,
+            assignee,
+            project,
+            agent_state,
+            all,
+        } => {
+            let cases = db.list_cases(
+                &actor,
+                &CaseFilter {
+                    status,
+                    assignee_id: assignee,
+                    project_id: project,
+                    agent_state,
+                    include_closed: all,
+                },
+            )?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&cases)?);
+            } else {
+                for c in &cases {
+                    let now_mark = if c.is_now { "★ " } else { "  " };
+                    println!(
+                        "{now_mark}[{:<8}] {:<7} @{:<11} {} ({})",
+                        c.priority.as_str(),
+                        c.status.as_str(),
+                        c.assignee_id,
+                        c.title,
+                        c.id
+                    );
+                }
+                println!("Total: {}", cases.len());
+            }
+        }
+        Commands::Show { case_id } => {
+            let c = db.get_case(&actor, &case_id)?;
+            let tasks = db.list_tasks_for_case(&actor, &case_id)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "case": c,
+                        "tasks": tasks,
+                    }))?
+                );
+            } else {
+                println!("# {} ({})", c.title, c.id);
+                println!(
+                    "Status: {} {} | Priority: {} | Assignee: {} | Agent: {}",
+                    c.status,
+                    if c.status_detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("— {}", c.status_detail)
+                    },
+                    c.priority,
+                    c.assignee_id,
+                    c.agent_state.as_str()
+                );
+                if !tasks.is_empty() {
+                    println!("\nTasks:");
+                    for t in &tasks {
+                        println!(
+                            "  - [{}] {} ({})",
+                            if t.done { "x" } else { " " },
+                            t.title,
+                            t.id
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Add {
+            title,
+            project,
+            pillar,
+            priority,
+            assignee,
+            visibility,
+            workflow,
+            planned_start,
+            planned_end,
+            due,
+            minutes,
+            body,
+        } => {
+            let assignee_id = assignee.unwrap_or_else(|| actor.id.clone());
+            let (c, _) = db.create_case(
+                &actor,
+                NewCase {
+                    id: None,
+                    project_id: project,
+                    pillar_id: pillar,
+                    title,
+                    status: Status::Active,
+                    status_detail: String::new(),
+                    priority,
+                    owner_id: actor.id.clone(),
+                    assignee_id,
+                    visibility,
+                    workflow_ref: workflow,
+                    planned_start,
+                    planned_end,
+                    due_at: due,
+                    estimated_minutes: minutes,
+                    body_md: body,
+                },
+            )?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            } else {
+                println!("Created case {} ({})", c.id, c.title);
+            }
+        }
+        Commands::Now { case_id } => {
+            let (c, _) = db.set_now_case(&actor, &case_id)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            } else {
+                println!("NOW focus set to: {} ({})", c.title, c.id);
+            }
+        }
+        Commands::Claim { case_id, session } => {
+            let (c, _) = db.claim_case(&actor, &case_id, &session)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            } else {
+                println!("Claimed case {} for session {}", c.id, session);
+            }
+        }
+        Commands::Gate {
+            case_id,
+            prompt,
+            human,
+        } => {
+            let (c, _) = db.open_human_gate(&actor, &case_id, &prompt, human.as_deref())?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            } else {
+                println!(
+                    "Opened human gate on {} -> @{}: {}",
+                    c.id, c.assignee_id, prompt
+                );
+            }
+        }
+        Commands::ResolveGate {
+            case_id,
+            decision,
+            next_assignee,
+        } => {
+            let (c, _) = db.resolve_human_gate(&actor, &case_id, &decision, &next_assignee)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            } else {
+                println!("Resolved gate on {} -> @{}", c.id, c.assignee_id);
+            }
+        }
+        Commands::Close { case_id, outcome } => {
+            let (c, _) = db.close_case(&actor, &case_id, &outcome)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            } else {
+                println!("Closed case {}: {}", c.id, outcome);
+            }
+        }
+        Commands::Task { action } => match action {
+            TaskCommands::Add {
+                case_id,
+                title,
+                assignee,
+            } => {
+                let a = assignee.unwrap_or_else(|| actor.id.clone());
+                let (t, _) = db.add_task(&actor, Some(&case_id), None, &title, &a)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&t)?);
+                } else {
+                    println!("Added task {} to {}", t.id, case_id);
+                }
+            }
+            TaskCommands::Toggle { task_id } => {
+                let (t, _) = db.toggle_task(&actor, &task_id)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&t)?);
+                } else {
+                    println!(
+                        "[{}] {} ({})",
+                        if t.done { "x" } else { " " },
+                        t.title,
+                        t.id
+                    );
+                }
+            }
+        },
+        Commands::Doc { action } => match action {
+            DocCommands::Register {
+                title,
+                path,
+                project,
+                case,
+                kind,
+                assignee,
+                max_age_days,
+                workflow,
+            } => {
+                let abs = std::fs::canonicalize(&path).unwrap_or(path);
+                let doc = db.register_document(
+                    &actor,
+                    NewDocument {
+                        id: None,
+                        project_id: project,
+                        case_id: case,
+                        title,
+                        file_path: abs.display().to_string(),
+                        doc_kind: kind,
+                        required: true,
+                        max_age_days,
+                        default_assignee_id: assignee,
+                        workflow_ref: workflow,
+                    },
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&doc)?);
+                } else {
+                    println!(
+                        "Registered document {} [{}] -> {}",
+                        doc.id,
+                        doc.freshness_state.as_str(),
+                        doc.file_path
+                    );
+                }
+            }
+            DocCommands::Depend { doc_id, on } => {
+                db.add_document_dependency(&doc_id, &on)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": true, "doc_id": doc_id, "upstream": on })
+                    );
+                } else {
+                    println!("Linked dependency: {doc_id} depends on {on}");
+                }
+            }
+            DocCommands::Verify { doc_id } => {
+                let (doc, _) = db.verify_document(&actor, &doc_id)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&doc)?);
+                } else {
+                    println!(
+                        "Verified document {} (BLAKE3: {})",
+                        doc.id,
+                        doc.blake3_hash.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            DocCommands::List { project } => {
+                let docs = db.list_documents(project.as_deref())?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&docs)?);
+                } else {
+                    for d in &docs {
+                        println!(
+                            "[{:<7}] {:<28} {} ({})",
+                            d.freshness_state.as_str(),
+                            d.id,
+                            d.title,
+                            d.file_path
+                        );
+                    }
+                }
+            }
+        },
+        Commands::Ooda { action } => match action {
+            OodaCommands::Scan => {
+                let (report, _) = db.scan_documents(&actor)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "OODA Scan: {} total | {} fresh | {} stale | {} missing | {} open OODA tasks",
+                        report.scanned_total,
+                        report.fresh_count,
+                        report.stale_count,
+                        report.missing_count,
+                        report.tasks_created_or_open
+                    );
+                    for f in &report.findings {
+                        println!(
+                            "  - [{}] {} (@{}): {}",
+                            f.state.as_str(),
+                            f.title,
+                            f.assignee_id,
+                            f.reason
+                        );
+                    }
+                }
+            }
+        },
+        Commands::Token { action } => match action {
+            TokenCommands::Create { for_actor, label } => {
+                db.ensure_actor(&for_actor, "agent", &for_actor)?;
+                let (token_id, raw_token) = db.create_api_token(&for_actor, &label)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "token_id": token_id,
+                            "actor_id": for_actor,
+                            "label": label,
+                            "token": raw_token,
+                        }))?
+                    );
+                } else {
+                    println!("Token created for '{for_actor}' ({token_id}):\n{raw_token}");
+                }
+            }
+        },
+        Commands::ImportVault { vault_dir } => {
+            let stats = import_vault(&db, &vault_dir)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!(
+                    "Imported Vault ({}): {} pillars, {} goals, {} contracts, {} projects, {} cases, {} tasks ({} warnings)",
+                    vault_dir.display(),
+                    stats.pillars_imported,
+                    stats.goals_imported,
+                    stats.contracts_imported,
+                    stats.projects_imported,
+                    stats.cases_imported,
+                    stats.tasks_imported,
+                    stats.warnings.len()
+                );
+                for w in &stats.warnings {
+                    eprintln!("  warning: {w}");
+                }
+            }
+        }
+        Commands::Serve { .. } => unreachable!(),
+    }
+
+    Ok(())
+}
