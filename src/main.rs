@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use koherent::db::Database;
+use koherent::hermes1::default_hermes_kanban_db;
 use koherent::mcp::run_mcp_stdio;
-use koherent::models::{AgentState, CaseFilter, NewCase, Priority, Status, Visibility};
+use koherent::models::{AgentState, CaseFilter, NewCase, NewNotification, Priority, Status, Visibility};
 use koherent::ooda::NewDocument;
 use koherent::server::{AppState, build_router};
 use koherent::storage::DEFAULT_HEAVY_THRESHOLD_BYTES;
@@ -167,6 +168,39 @@ enum Commands {
         session: String,
     },
 
+    /// Send, list, or dismiss multi-device notifications across Omarchy desktops & GrapheneOS
+    Notify {
+        title: String,
+        #[arg(default_value = "")]
+        body: String,
+        #[arg(long, default_value = "pierre-emil")]
+        to: String,
+        #[arg(long, default_value = "normal")]
+        urgency: String,
+        #[arg(long)]
+        glyph: Option<String>,
+        #[arg(long)]
+        sticky: bool,
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long)]
+        replace_key: Option<String>,
+    },
+
+    /// Acknowledge or dismiss notifications (used by the Omarchy Tasks bar panel)
+    Notifications {
+        #[command(subcommand)]
+        action: NotificationCommands,
+    },
+
+    /// Two-way integration with Hermes 1.0 ("Olympus") kanban.db
+    Hermes {
+        #[command(subcommand)]
+        action: HermesCommands,
+    },
+
     /// Run the JSON-RPC 2.0 Model Context Protocol (MCP) server over stdin/stdout
     Mcp,
 
@@ -240,6 +274,40 @@ enum TokenCommands {
         for_actor: String,
         #[arg(long, default_value = "default")]
         label: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NotificationCommands {
+    List,
+    AckDesktop { notification_id: String },
+    Dismiss { id_or_all: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum HermesCommands {
+    /// Run full two-way reconciliation between koherent.db and Hermes 1.0 ~/.hermes/kanban.db
+    Sync {
+        #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB", default_value_os_t = default_hermes_kanban_db())]
+        kanban_db: PathBuf,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Dispatch a Koherent case directly into Hermes 1.0 kanban.db (--goal + koherent skill)
+    Dispatch {
+        case_id: String,
+        #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB", default_value_os_t = default_hermes_kanban_db())]
+        kanban_db: PathBuf,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Reply to and unblock a Hermes 1.0 human wait (kanban-empowered or blocked card)
+    Reply {
+        case_or_hermes_id: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB", default_value_os_t = default_hermes_kanban_db())]
+        kanban_db: PathBuf,
     },
 }
 
@@ -780,6 +848,110 @@ async fn main() -> Result<()> {
                 println!("No queued jobs for @{}", actor.id);
             }
         }
+        Commands::Notify {
+            title,
+            body,
+            to,
+            urgency,
+            glyph,
+            sticky,
+            case,
+            action,
+            replace_key,
+        } => {
+            let (notif, _) = db.send_notification(
+                &actor,
+                NewNotification {
+                    recipient_id: to,
+                    urgency,
+                    title,
+                    body,
+                    glyph,
+                    sticky,
+                    case_id: case,
+                    action_kind: action,
+                    replace_key,
+                },
+            )?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&notif)?);
+            } else {
+                println!(
+                    "Sent [{}] notification {} -> @{}: {}",
+                    notif.urgency, notif.id, notif.recipient_id, notif.title
+                );
+            }
+        }
+        Commands::Notifications { action } => match action {
+            NotificationCommands::List => {
+                let list = db.list_unread_notifications(&actor)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    for n in &list {
+                        println!("[{}] {} — {} ({})", n.urgency, n.title, n.body, n.id);
+                    }
+                }
+            }
+            NotificationCommands::AckDesktop { notification_id } => {
+                db.ack_notification_desktop(&notification_id)?;
+                if cli.json {
+                    println!("{}", serde_json::json!({ "ok": true }));
+                }
+            }
+            NotificationCommands::Dismiss { id_or_all } => {
+                let _ = db.dismiss_notification(&actor, &id_or_all)?;
+                if cli.json {
+                    println!("{}", serde_json::json!({ "ok": true }));
+                } else {
+                    println!("Dismissed {id_or_all}");
+                }
+            }
+        },
+        Commands::Hermes { action } => match action {
+            HermesCommands::Sync { kanban_db, profile } => {
+                let rep = db.sync_with_hermes1(&actor, &kanban_db, &profile)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "Hermes 1.0 sync: {} pushed | {} imported | {} gates synced | {} completions | {} active cards",
+                        rep.pushed_to_hermes,
+                        rep.imported_from_hermes,
+                        rep.gates_synced,
+                        rep.completed_synced,
+                        rep.active_hermes_cards
+                    );
+                }
+            }
+            HermesCommands::Dispatch {
+                case_id,
+                kanban_db,
+                profile,
+            } => {
+                let hid = db.dispatch_case_to_hermes1(&actor, &case_id, &kanban_db, &profile)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": true, "case_id": case_id, "hermes_task_id": hid })
+                    );
+                } else {
+                    println!("Dispatched {case_id} to Hermes 1.0 card {hid} (@{profile})");
+                }
+            }
+            HermesCommands::Reply {
+                case_or_hermes_id,
+                message,
+                kanban_db,
+            } => {
+                db.reply_and_unblock_hermes1(&actor, &case_or_hermes_id, &message, &kanban_db)?;
+                if cli.json {
+                    println!("{}", serde_json::json!({ "ok": true }));
+                } else {
+                    println!("Replied and unblocked {case_or_hermes_id}");
+                }
+            }
+        },
         Commands::Mcp | Commands::Serve { .. } => unreachable!(),
     }
 

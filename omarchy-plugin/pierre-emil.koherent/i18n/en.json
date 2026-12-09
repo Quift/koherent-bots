@@ -1,29 +1,41 @@
 {
-  "bar.idle": "Koherent",
-  "bar.tooltipIdle": "Koherent — no active Now focus selected",
-  "bar.tooltipNow": "Now: %1",
+  "bar.title": "Tasks",
+  "bar.tooltipIdle": "Tasks — click to open panel, right-click to sync Hermes 1 & OODA",
+  "bar.tooltipNow": "Focus: %1",
   "bar.tooltipGates": {
-    "one": "%1 agent waiting for your decision",
-    "other": "%1 agents waiting for your decision"
+    "one": "%1 item waiting on your decision",
+    "other": "%1 items waiting on your decision"
   },
-  "popup.header": "Koherent Life OS",
-  "popup.nowHeading": "NOW FOCUS",
-  "popup.noFocus": "No active Now task selected",
-  "popup.gatesHeading": "HUMAN GATES",
-  "popup.approve": "Approve",
-  "popup.openCases": {
-    "one": "%1 open case",
-    "other": "%1 open cases"
-  },
-  "popup.agentRuns": {
-    "one": "%1 agent active",
-    "other": "%1 agents active"
-  },
-  "popup.docsFresh": "Docs OK (%1)",
-  "popup.docsStale": {
-    "one": "%1 stale doc",
-    "other": "%1 stale docs"
-  },
-  "popup.scanOoda": "OODA Scan",
-  "notify.gateTitle": "Koherent — Agent Needs Decision"
+  "panel.title": "Tasks",
+  "panel.quickAddPlaceholder": "Add task… (Enter = save, Ctrl+Enter = send to Hermes 1)",
+  "panel.filterPlaceholder": "Filter active cases…",
+  "panel.replyPlaceholder": "Reply to unblock Hermes 1… (Enter = send)",
+  "panel.tabToday": "Today",
+  "panel.tabCases": "Cases",
+  "panel.tabHermes": "Hermes 1",
+  "panel.tabAlerts": "Alerts",
+  "panel.sync": "Sync",
+  "panel.openApp": "App",
+  "panel.nowHeading": "ACTIVE FOCUS",
+  "panel.noFocus": "No active focus pinned — pick one in Cases (f) or add a task above.",
+  "panel.gatesHeading": "WAITING ON YOU",
+  "panel.todayHeading": "TODAY & DEADLINES",
+  "panel.noToday": "No time-blocked tasks or deadlines due today.",
+  "panel.noCases": "No matching active cases.",
+  "panel.noHermes": "No active Hermes 1.0 kanban cards. Press 'a' on any case to dispatch.",
+  "panel.noAlerts": "All caught up — no unread notifications.",
+  "panel.approve": "Approve",
+  "panel.reply": "Reply",
+  "panel.focus": "Focus",
+  "panel.sendHermes": "Send to Hermes 1",
+  "panel.complete": "Done",
+  "panel.dismiss": "Dismiss",
+  "panel.clearAll": "Clear All",
+  "panel.openCases": "%1 open",
+  "panel.agentRuns": "%1 Hermes active",
+  "panel.docsFresh": "%1 docs fresh",
+  "panel.docsStale": "%1 docs stale",
+  "panel.keysHint": "1-4 views · n new · / filter · j/k move · f focus · a hermes · d done",
+  "notify.gateTitle": "Koherent — Decision Needed",
+  "notify.openTasks": "Open Tasks"
 }

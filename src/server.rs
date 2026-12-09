@@ -2,7 +2,11 @@ use crate::caldav::{
     build_caldav_multistatus_xml, build_icalendar_feed, decode_basic_auth_password,
 };
 use crate::db::{Database, DbError};
-use crate::models::{Actor, AgentState, CaseFilter, EventRecord, NewCase, Priority, Status, Visibility};
+use crate::hermes1::default_hermes_kanban_db;
+use crate::models::{
+    Actor, AgentState, CaseFilter, EventRecord, NewCase, NewNotification, Priority, Status,
+    Visibility,
+};
 use crate::oidc::{
     OidcConfig, build_authorize_redirect_url, exchange_code_for_userinfo, random_url_safe_token,
     resolve_actor_from_claims,
@@ -146,11 +150,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/cases/{id}/claim", post(claim_case_handler))
         .route("/api/v1/cases/{id}/gate", post(open_gate_handler))
         .route("/api/v1/cases/{id}/resolve-gate", post(resolve_gate_handler))
+        .route("/api/v1/cases/{id}/hermes", post(dispatch_hermes_handler))
         .route("/api/v1/cases/{id}/close", post(close_case_handler))
         .route("/api/v1/tasks/{id}/toggle", post(toggle_task_handler))
         .route("/api/v1/documents", get(list_docs_handler).post(register_doc_handler))
         .route("/api/v1/documents/{id}/verify", post(verify_doc_handler))
         .route("/api/v1/ooda/scan", post(ooda_scan_handler))
+        .route("/api/v1/notify", post(send_notify_handler))
+        .route("/api/v1/notifications", get(list_notifications_handler))
+        .route("/api/v1/notifications/{id}/dismiss", post(dismiss_notification_handler))
+        .route("/api/v1/hermes/sync", post(hermes_sync_handler))
+        .route("/api/v1/hermes/reply", post(hermes_reply_handler))
         .route("/api/v1/events/stream", get(sse_stream_handler))
         // CalDAV / iCalendar (RFC 5545 + DAVx5 GrapheneOS discovery)
         .route("/.well-known/caldav", any(well_known_caldav_handler))
@@ -793,6 +803,110 @@ async fn ooda_scan_handler(
         state.publish(ev);
     }
     Ok(Json(serde_json::json!({ "ok": true, "report": report })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SendNotifyReq {
+    recipient_id: Option<String>,
+    urgency: Option<String>,
+    title: String,
+    body: Option<String>,
+    glyph: Option<String>,
+    sticky: Option<bool>,
+    case_id: Option<String>,
+    action_kind: Option<String>,
+    replace_key: Option<String>,
+}
+
+async fn send_notify_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SendNotifyReq>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let (notif, ev) = db.send_notification(
+        &actor,
+        NewNotification {
+            recipient_id: req.recipient_id.unwrap_or_else(|| "pierre-emil".to_string()),
+            urgency: req.urgency.unwrap_or_else(|| "normal".to_string()),
+            title: req.title,
+            body: req.body.unwrap_or_default(),
+            glyph: req.glyph,
+            sticky: req.sticky.unwrap_or(false),
+            case_id: req.case_id,
+            action_kind: req.action_kind,
+            replace_key: req.replace_key,
+        },
+    )?;
+    state.publish(ev);
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "ok": true, "notification": notif })),
+    ))
+}
+
+async fn list_notifications_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let notifs = db.list_unread_notifications(&actor)?;
+    Ok(Json(serde_json::json!({ "ok": true, "notifications": notifs })))
+}
+
+async fn dismiss_notification_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let ev = db.dismiss_notification(&actor, &id)?;
+    state.publish(ev);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn dispatch_hermes_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let hermes_db = default_hermes_kanban_db();
+    let hid = db.dispatch_case_to_hermes1(&actor, &id, &hermes_db, "default")?;
+    Ok(Json(serde_json::json!({ "ok": true, "hermes_task_id": hid })))
+}
+
+async fn hermes_sync_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let hermes_db = default_hermes_kanban_db();
+    let report = db.sync_with_hermes1(&actor, &hermes_db, "default")?;
+    Ok(Json(serde_json::json!({ "ok": true, "report": report })))
+}
+
+#[derive(Debug, Deserialize)]
+struct HermesReplyReq {
+    id: String,
+    reply: String,
+}
+
+async fn hermes_reply_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<HermesReplyReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let hermes_db = default_hermes_kanban_db();
+    db.reply_and_unblock_hermes1(&actor, &req.id, &req.reply, &hermes_db)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Debug, Default, Deserialize)]

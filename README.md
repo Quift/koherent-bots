@@ -4,41 +4,65 @@ Local-first human & agentic Life OS engine built in Rust + QML/Qt6 Quick for **O
 
 ---
 
-## Architecture (Etapps E1–E6)
+## Architecture (Etapps E1–E7)
 
 | Component | Path | Role |
 |---|---|---|
-| **Core Engine, CLI, HTTP/SSE, MCP & CalDAV** | `src/` (`koherent`) | Single static Rust binary over SQLite WAL: Life OS hierarchy (`Pillar → Goal → Contract → Project → Case → Task`), `BLAKE3` OODA Document Manifests, Zitadel OIDC + PKCE `S256` & Bearer tokens, JSON-RPC MCP server, RFC 5545 CalDAV/iCal, and 3-tier NAS storage tiering |
-| **Omarchy Bar Plugin** | `omarchy-plugin/pierre-emil.koherent/` | Event-driven Quickshell QML widget (`FileView` zero-polling) showing active **Now** focus, `[x]` checkoffs in `PopupCard`, and urgent `blocked_on_human` agent gate alerts |
+| **Core Engine, CLI, HTTP/SSE, MCP, CalDAV & Notifications** | `src/` (`koherent`) | Single static Rust binary over SQLite WAL: Life OS hierarchy (`Pillar → Goal → Contract → Project → Case → Task`), `BLAKE3` OODA Document Manifests, two-way **Hermes 1.0 ("Olympus")** `kanban.db` sync, multi-device `koherent_notify` notification bus, Zitadel OIDC + PKCE `S256`, JSON-RPC MCP server, RFC 5545 CalDAV/iCal, and 3-tier NAS storage tiering |
+| **Omarchy `"Tasks"` KeyboardPanel** | `omarchy-plugin/pierre-emil.koherent/` | Event-driven Quickshell `KeyboardPanel` (`FileView` zero-polling) with inline Quick-Add (`Enter` save, `Ctrl+Enter` dispatch to Hermes 1.0), 4 views (`Today`, `Cases`, `Hermes 1`, `Alerts`), inline reply to Hermes human waits, and `omarchy-notification-send` (`--sticky` & `--action` buttons) |
+| **Omarchy Bar Calendar (`Intemporel`)** | `~/.config/omarchy/plugins/intemporel/` + `~/.config/intemporel/calendars.jsonc` | Drop-in center clock & ICS calendar displaying Koherent scheduled blocks, `[DUE]` deadlines, `[DONE]` completions (`calendar-<actor>.ics`), and Google Calendar `.ics` meetings |
+| **Hermes 1.0 Native Plugin (Manifest v2)** | `hermes-plugin/` (`~/.hermes/plugins/koherent/`) | Native Hermes 1.0 ("Olympus") plugin providing `koherent_notify` and `koherent_sync` tools plus `on_kanban_dispatch_tick` and `on_kanban_worker_exited` hooks |
 | **Native Omarchy Desktop App** | `desktop-app/` (`koherent-app`) | Keyboard-first C++/Qt6 Quick window (`Super + Space`), live Omarchy `colors.toml` theme & Hyprland corner rounding, `en`/`da`/`sv`/`fr` translations |
 | **`work.koherent.se` Webapp & PWA** | `src/webapp.rs` | Responsive desktop/TV/mobile Webapp & installable GrapheneOS Pixel 11 PWA with Zitadel OIDC (Passkeys) + SSE real-time updates |
-| **Hermes Worker Skill** | `hermes-skill/SKILL.md` | Atomic job claiming (`koherent --actor hermes next`), `BLAKE3` document verification, and human gate handoff |
 | **Bedroom Server Deploy Bundle** | `deploy/` | `systemd` services & timers (`koherentd`, 30m OODA + 7d cold media sweep, hourly Zyxel NAS backup) + `Caddyfile` for `work.koherent.se` |
+
+---
+
+## Omarchy `"Tasks"` Bar Panel Shortcuts
+
+Click **`✓ Tasks`** on the bar (or run `omarchy-shell pierre-emil.koherent toggle`):
+
+- `1` / `2` / `3` / `4` (or `h` / `l`): Switch between **Today**, **Cases**, **Hermes 1**, and **Alerts**
+- `n`: Focus Quick-Add (`Enter` = create task, `Ctrl+Enter` = create & dispatch directly to Hermes 1.0)
+- `/`: Jump to **Cases** filter
+- `j` / `k` (or `Up` / `Down`): Move cursor
+- `f` / `Enter`: Pin selected case as active **Now** Focus (or toggle checklist item in **Today**)
+- `a`: Dispatch selected case to **Hermes 1.0** (`~/.hermes/kanban.db`)
+- `r`: Reply inline to unblock a `blocked` / `review` Hermes 1.0 card (or trigger sync)
+- `d` / `x`: Mark selected case Done (or dismiss alert)
+- `o` / Middle-click bar pill: Launch full `koherent-app` desktop window
+- Right-click bar pill: Trigger immediate Hermes 1.0 two-way sync + OODA scan
 
 ---
 
 ## CLI Quick Reference
 
 ```bash
-# Non-destructively import Obsidian Life OS Vault into SQLite
+# Non-destructively import Obsidian Life OS Vault into SQLite (also updates bar-*.json & calendar-*.ics)
 koherent import-vault ~/Documents/Pierre-Emil
 
-# View active Now focus, human gates, active agent runs & OODA doc freshness
+# View active Now focus, human gates, active agent runs, alerts & OODA doc freshness
 koherent summary
 koherent --actor solveig summary
 
-# Set active Now task (instantly updates Omarchy Bar & Native App)
+# Set active Now task (instantly updates Omarchy Tasks Bar & Native App)
 koherent now <case_id>
+
+# Two-way Hermes 1.0 ("Olympus") kanban.db integration
+koherent hermes sync
+koherent hermes dispatch <case_id>
+koherent hermes reply <case_or_hermes_id> --message "Use the 2015 edition"
+
+# Multi-device agent/CLI notification tool (Omarchy desktop --sticky/--action + GrapheneOS ntfy)
+koherent --actor hermes notify "Module 4 Ready" "All 14 citations verified." \
+  --to pierre-emil --urgency critical --sticky --case <case_id> --action approve_gate --replace-key mod4
+koherent notifications list
+koherent notifications dismiss all
 
 # Register project deliverable/spec & run BLAKE3 OODA freshness inspection
 koherent doc register --project <proj_id> --title "Spec" --kind spec --path /path/to/spec.md
 koherent doc depend <downstream_doc_id> --on <upstream_doc_id>
 koherent ooda scan
-
-# Hermes atomic queue claim / human decision gate / completion
-koherent --actor hermes --json next --session hermes-1
-koherent --actor hermes gate <case_id> --prompt "Approve section 3 pricing?" --human pierre-emil
-koherent resolve-gate <case_id> --decision "Approved" --next-assignee hermes
 
 # Issue Bearer token for DAVx5 (GrapheneOS CalDAV), PWA, or Hermes
 koherent token create --for-actor pierre-emil --label "pixel11-davx5"
@@ -64,6 +88,7 @@ koherent --actor hermes mcp
    - Base URL: `https://work.koherent.se/.well-known/caldav`
    - Username: `pierre-emil` (or `solveig`)
    - Password: `<token from 'koherent token create'>`
+3. **Push Notifications (`ntfy` / UnifiedPush):** Set `KOHERENT_NTFY_URL=https://ntfy.koherent.se/koherent` so every `normal`/`critical` `koherent_notify` alert pushes instantaneously to GrapheneOS.
 
 ---
 
@@ -75,3 +100,4 @@ koherent --actor hermes mcp
 - `contracts/e4-hermes-caldav.md`
 - `contracts/e5-storage-tiering.md`
 - `contracts/e6-desktop-deploy.md`
+- `contracts/e7-ux-hermes1-calendar-notify.md`

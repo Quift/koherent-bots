@@ -1,17 +1,17 @@
 {
   "schemaVersion": 1,
   "id": "pierre-emil.koherent",
-  "name": "Koherent",
-  "version": "0.1.0",
+  "name": "Tasks",
+  "version": "0.2.0",
   "author": "pierre-emil",
-  "description": "Active Now focus, OODA document health, and agent human-gate alerts in the Omarchy bar",
+  "description": "Interactive Tasks, Cases, Hermes 1.0 kanban, and multi-device agent notifications panel for the Omarchy bar",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "Koherent",
-    "description": "Tracks your active Now task and agent human gates",
+    "displayName": "Tasks",
+    "description": "Quick-add tasks, focus checklist, Hermes 1.0 kanban sync & agent alerts",
     "category": "Productivity",
     "allowMultiple": false,
     "defaultSection": "centerBegin"

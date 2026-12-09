@@ -1,7 +1,9 @@
 pub mod caldav;
 pub mod db;
+pub mod hermes1;
 pub mod mcp;
 pub mod models;
+pub mod notify;
 pub mod oidc;
 pub mod ooda;
 pub mod server;

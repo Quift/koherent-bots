@@ -1,29 +1,41 @@
 {
-  "bar.idle": "Koherent",
-  "bar.tooltipIdle": "Koherent — inget aktivt Now-uppdrag valt",
-  "bar.tooltipNow": "Nu: %1",
+  "bar.title": "Tasks",
+  "bar.tooltipIdle": "Tasks — klicka för panel, högerklicka för Hermes 1 & OODA-synk",
+  "bar.tooltipNow": "Fokus: %1",
   "bar.tooltipGates": {
-    "one": "%1 agent väntar på ditt beslut",
-    "other": "%1 agenter väntar på ditt beslut"
+    "one": "%1 ärende väntar på ditt beslut",
+    "other": "%1 ärenden väntar på ditt beslut"
   },
-  "popup.header": "Koherent Life OS",
-  "popup.nowHeading": "FOKUS NU",
-  "popup.noFocus": "Inget aktivt Now-uppdrag valt",
-  "popup.gatesHeading": "MÄNSKLIGA GRINDAR",
-  "popup.approve": "Godkänn",
-  "popup.openCases": {
-    "one": "%1 öppet ärende",
-    "other": "%1 öppna ärenden"
-  },
-  "popup.agentRuns": {
-    "one": "%1 aktiv agent",
-    "other": "%1 aktiva agenter"
-  },
-  "popup.docsFresh": "Dokument OK (%1)",
-  "popup.docsStale": {
-    "one": "%1 inaktuellt dok",
-    "other": "%1 inaktuella dok"
-  },
-  "popup.scanOoda": "OODA-kontroll",
-  "notify.gateTitle": "Koherent — Agent väntar på beslut"
+  "panel.title": "Tasks",
+  "panel.quickAddPlaceholder": "Ny uppgift… (Enter = spara, Ctrl+Enter = skicka till Hermes 1)",
+  "panel.filterPlaceholder": "Filtrera aktiva ärenden…",
+  "panel.replyPlaceholder": "Svara för att låsa upp Hermes 1… (Enter = skicka)",
+  "panel.tabToday": "Idag",
+  "panel.tabCases": "Ärenden",
+  "panel.tabHermes": "Hermes 1",
+  "panel.tabAlerts": "Notiser",
+  "panel.sync": "Synka",
+  "panel.openApp": "App",
+  "panel.nowHeading": "AKTIVT FOKUS",
+  "panel.noFocus": "Inget fokus valt — välj ett under Ärenden (f) eller lägg till ovan.",
+  "panel.gatesHeading": "VÄNTAR PÅ DIG",
+  "panel.todayHeading": "IDAG & DEADLINES",
+  "panel.noToday": "Inga tidsblockerade ärenden eller deadlines idag.",
+  "panel.noCases": "Inga matchande aktiva ärenden.",
+  "panel.noHermes": "Inga aktiva Hermes 1.0-kort. Tryck 'a' på ett ärende för att delegera.",
+  "panel.noAlerts": "Inga olästa notiser.",
+  "panel.approve": "Godkänn",
+  "panel.reply": "Svara",
+  "panel.focus": "Fokus",
+  "panel.sendHermes": "Skicka till Hermes 1",
+  "panel.complete": "Klar",
+  "panel.dismiss": "Avfärda",
+  "panel.clearAll": "Rensa alla",
+  "panel.openCases": "%1 öppna",
+  "panel.agentRuns": "%1 Hermes aktiva",
+  "panel.docsFresh": "%1 dok aktuella",
+  "panel.docsStale": "%1 dok inaktuella",
+  "panel.keysHint": "1-4 vyer · n ny · / sök · j/k flytta · f fokus · a hermes · d klar",
+  "notify.gateTitle": "Koherent — Beslut krävs",
+  "notify.openTasks": "Öppna Tasks"
 }

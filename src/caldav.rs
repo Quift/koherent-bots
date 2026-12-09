@@ -72,6 +72,23 @@ pub fn build_icalendar_feed(db: &Database, viewer: &Actor) -> Result<String> {
             lines.push(format!("DTSTAMP:{dtstamp}"));
             if is_date_only {
                 lines.push(format!("DTSTART;VALUE=DATE:{dtstart}"));
+                let dtend_date = c
+                    .planned_end
+                    .as_deref()
+                    .and_then(|e| {
+                        (e.trim().len() >= 10)
+                            .then(|| NaiveDate::parse_from_str(&e.trim()[..10], "%Y-%m-%d").ok())
+                            .flatten()
+                    })
+                    .map(|d| (d + Duration::days(1)).format("%Y%m%d").to_string())
+                    .or_else(|| {
+                        NaiveDate::parse_from_str(&start_raw.trim()[..10], "%Y-%m-%d")
+                            .ok()
+                            .map(|d| (d + Duration::days(1)).format("%Y%m%d").to_string())
+                    });
+                if let Some(end_str) = dtend_date {
+                    lines.push(format!("DTEND;VALUE=DATE:{end_str}"));
+                }
             } else {
                 lines.push(format!("DTSTART:{dtstart}"));
                 let dtend = c
@@ -119,6 +136,12 @@ pub fn build_icalendar_feed(db: &Database, viewer: &Actor) -> Result<String> {
             lines.push(format!("DTSTAMP:{dtstamp}"));
             if is_date_only {
                 lines.push(format!("DTSTART;VALUE=DATE:{dtdone}"));
+                if let Ok(d) = NaiveDate::parse_from_str(&done_raw.trim()[..10], "%Y-%m-%d") {
+                    lines.push(format!(
+                        "DTEND;VALUE=DATE:{}",
+                        (d + Duration::days(1)).format("%Y%m%d")
+                    ));
+                }
             } else {
                 lines.push(format!("DTSTART:{dtdone}"));
                 lines.push(format!("DTEND:{dtdone}"));
@@ -127,7 +150,31 @@ pub fn build_icalendar_feed(db: &Database, viewer: &Actor) -> Result<String> {
             lines.push("END:VEVENT".to_string());
         }
 
-        // 3. Open cases -> VTODO (synced by DAVx5 / Thunderbird Tasks / OpenTasks on GrapheneOS)
+        // 3. Deadlines without a specific planned_start -> emit all-day [DUE] VEVENT so Intemporel renders day dots!
+        if c.planned_start.is_none()
+            && c.status != Status::Closed
+            && c.status != Status::Parked
+            && let Some(ref due_raw) = c.due_at
+            && due_raw.trim().len() >= 10
+            && let Ok(due_date) = NaiveDate::parse_from_str(&due_raw.trim()[..10], "%Y-%m-%d")
+        {
+            let next_date = due_date + Duration::days(1);
+            lines.push("BEGIN:VEVENT".to_string());
+            lines.push(format!("UID:due-{}@work.koherent.se", c.id));
+            lines.push(format!("DTSTAMP:{dtstamp}"));
+            lines.push(format!(
+                "DTSTART;VALUE=DATE:{}",
+                due_date.format("%Y%m%d")
+            ));
+            lines.push(format!(
+                "DTEND;VALUE=DATE:{}",
+                next_date.format("%Y%m%d")
+            ));
+            lines.push(format!("SUMMARY:[DUE] {}", escape_ics(&c.title)));
+            lines.push("END:VEVENT".to_string());
+        }
+
+        // 4. Open cases -> VTODO (synced by DAVx5 / Thunderbird Tasks / OpenTasks on GrapheneOS)
         if c.status != Status::Closed && c.status != Status::Parked {
             lines.push("BEGIN:VTODO".to_string());
             lines.push(format!("UID:todo-{}@work.koherent.se", c.id));

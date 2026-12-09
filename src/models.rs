@@ -305,6 +305,8 @@ pub struct Case {
     pub estimated_minutes: Option<i64>,
     pub body_md: String,
     pub vault_path: Option<String>,
+    #[serde(default)]
+    pub hermes_task_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -417,6 +419,57 @@ pub struct DocHealthCounts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationRecord {
+    pub id: String,
+    pub sender_id: String,
+    pub recipient_id: String,
+    pub urgency: String,
+    pub title: String,
+    pub body: String,
+    pub glyph: Option<String>,
+    pub sticky: bool,
+    pub case_id: Option<String>,
+    pub action_kind: Option<String>,
+    pub replace_key: Option<String>,
+    pub read_at: Option<String>,
+    pub delivered_desktop_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewNotification {
+    pub recipient_id: String,
+    pub urgency: String,
+    pub title: String,
+    pub body: String,
+    pub glyph: Option<String>,
+    pub sticky: bool,
+    pub case_id: Option<String>,
+    pub action_kind: Option<String>,
+    pub replace_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HermesCardSummary {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub assignee: String,
+    pub block_kind: Option<String>,
+    pub latest_comment: Option<String>,
+    pub koherent_case_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HermesSyncReport {
+    pub pushed_to_hermes: usize,
+    pub imported_from_hermes: usize,
+    pub gates_synced: usize,
+    pub completed_synced: usize,
+    pub active_hermes_cards: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SummaryPayload {
     pub actor_id: String,
     pub now_case: Option<Case>,
@@ -426,6 +479,14 @@ pub struct SummaryPayload {
     pub active_agent_runs: Vec<Case>,
     pub today_scheduled_cases: Vec<Case>,
     pub doc_health: DocHealthCounts,
+    #[serde(default)]
+    pub active_cases_preview: Vec<Case>,
+    #[serde(default)]
+    pub unread_notifications: Vec<NotificationRecord>,
+    #[serde(default)]
+    pub unread_notifications_count: usize,
+    #[serde(default)]
+    pub hermes_cards: Vec<HermesCardSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

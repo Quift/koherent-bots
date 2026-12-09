@@ -158,6 +158,25 @@ pub fn handle_mcp_request(
                         "name": "koherent_ooda_scan",
                         "description": "Scan all registered project documents for missing files or upstream BLAKE3 drift and generate OODA tasks.",
                         "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "koherent_notify",
+                        "description": "Send a multi-device notification to Pierre-Emil and/or Solveig across Omarchy desktops (supporting --sticky and clickable action buttons) and GrapheneOS Pixel 11s.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "recipient": { "type": "string", "description": "pierre-emil, solveig, or both", "default": "pierre-emil" },
+                                "urgency": { "type": "string", "enum": ["low", "normal", "critical"], "default": "normal" },
+                                "title": { "type": "string" },
+                                "body": { "type": "string" },
+                                "glyph": { "type": "string", "description": "Optional Nerd Font icon glyph" },
+                                "sticky": { "type": "boolean", "description": "Stay on Omarchy desktop until clicked/dismissed" },
+                                "case_id": { "type": "string" },
+                                "action_kind": { "type": "string", "enum": ["approve_gate", "focus_case", "open_panel"] },
+                                "replace_key": { "type": "string", "description": "Optional dedup key to update a live progress toast in place" }
+                            },
+                            "required": ["title"]
+                        }
                     }
                 ]
             }),
@@ -254,6 +273,64 @@ fn dispatch_tool_call(
         "koherent_ooda_scan" => {
             let (report, _) = db.scan_documents(actor)?;
             Ok(serde_json::to_value(report)?)
+        }
+        "koherent_notify" => {
+            let title = args
+                .get("title")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing title"))?
+                .to_string();
+            let recipient_id = args
+                .get("recipient")
+                .and_then(|s| s.as_str())
+                .unwrap_or("pierre-emil")
+                .to_string();
+            let urgency = args
+                .get("urgency")
+                .and_then(|s| s.as_str())
+                .unwrap_or("normal")
+                .to_string();
+            let body = args
+                .get("body")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let glyph = args
+                .get("glyph")
+                .and_then(|s| s.as_str())
+                .map(str::to_string);
+            let sticky = args
+                .get("sticky")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let case_id = args
+                .get("case_id")
+                .and_then(|s| s.as_str())
+                .map(str::to_string);
+            let action_kind = args
+                .get("action_kind")
+                .and_then(|s| s.as_str())
+                .map(str::to_string);
+            let replace_key = args
+                .get("replace_key")
+                .and_then(|s| s.as_str())
+                .map(str::to_string);
+
+            let (notif, _) = db.send_notification(
+                actor,
+                crate::models::NewNotification {
+                    recipient_id,
+                    urgency,
+                    title,
+                    body,
+                    glyph,
+                    sticky,
+                    case_id,
+                    action_kind,
+                    replace_key,
+                },
+            )?;
+            Ok(serde_json::to_value(notif)?)
         }
         other => anyhow::bail!("unknown tool '{other}'"),
     }

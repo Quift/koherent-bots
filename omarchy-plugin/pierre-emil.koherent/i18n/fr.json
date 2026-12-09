@@ -1,29 +1,41 @@
 {
-  "bar.idle": "Koherent",
-  "bar.tooltipIdle": "Koherent — aucune tâche active sélectionnée",
-  "bar.tooltipNow": "Maintenant : %1",
+  "bar.title": "Tasks",
+  "bar.tooltipIdle": "Tasks — cliquer pour ouvrir, clic droit pour synchroniser Hermes 1 & OODA",
+  "bar.tooltipNow": "Focus : %1",
   "bar.tooltipGates": {
-    "one": "%1 agent attend votre décision",
-    "other": "%1 agents attendent votre décision"
+    "one": "%1 élément attend votre décision",
+    "other": "%1 éléments attendent votre décision"
   },
-  "popup.header": "Koherent Life OS",
-  "popup.nowHeading": "EN COURS",
-  "popup.noFocus": "Aucune tâche active sélectionnée",
-  "popup.gatesHeading": "DÉCISIONS REQUISES",
-  "popup.approve": "Approuver",
-  "popup.openCases": {
-    "one": "%1 dossier ouvert",
-    "other": "%1 dossiers ouverts"
-  },
-  "popup.agentRuns": {
-    "one": "%1 agent actif",
-    "other": "%1 agents actifs"
-  },
-  "popup.docsFresh": "Docs à jour (%1)",
-  "popup.docsStale": {
-    "one": "%1 doc obsolète",
-    "other": "%1 docs obsolètes"
-  },
-  "popup.scanOoda": "Scan OODA",
-  "notify.gateTitle": "Koherent — Décision requise"
+  "panel.title": "Tasks",
+  "panel.quickAddPlaceholder": "Nouvelle tâche… (Entrée = créer, Ctrl+Entrée = envoyer à Hermes 1)",
+  "panel.filterPlaceholder": "Filtrer les dossiers actifs…",
+  "panel.replyPlaceholder": "Répondre pour débloquer Hermes 1… (Entrée = envoyer)",
+  "panel.tabToday": "Aujourd'hui",
+  "panel.tabCases": "Dossiers",
+  "panel.tabHermes": "Hermes 1",
+  "panel.tabAlerts": "Alertes",
+  "panel.sync": "Sync",
+  "panel.openApp": "App",
+  "panel.nowHeading": "FOCUS ACTIF",
+  "panel.noFocus": "Aucun focus actif — choisissez-en un dans Dossiers (f) ou ajoutez ci-dessus.",
+  "panel.gatesHeading": "EN ATTENTE DE VOUS",
+  "panel.todayHeading": "AUJOURD'HUI & ÉCHÉANCES",
+  "panel.noToday": "Aucune tâche planifiée ou échéance aujourd'hui.",
+  "panel.noCases": "Aucun dossier actif correspondant.",
+  "panel.noHermes": "Aucune carte Hermes 1.0 active. Appuyez sur 'a' pour déléguer.",
+  "panel.noAlerts": "Aucune notification non lue.",
+  "panel.approve": "Approuver",
+  "panel.reply": "Répondre",
+  "panel.focus": "Focus",
+  "panel.sendHermes": "Envoyer à Hermes 1",
+  "panel.complete": "Terminé",
+  "panel.dismiss": "Ignorer",
+  "panel.clearAll": "Tout effacer",
+  "panel.openCases": "%1 ouverts",
+  "panel.agentRuns": "%1 Hermes actifs",
+  "panel.docsFresh": "%1 docs à jour",
+  "panel.docsStale": "%1 docs obsolètes",
+  "panel.keysHint": "1-4 vues · n nouveau · / filtrer · j/k bouger · f focus · a hermes · d fini",
+  "notify.gateTitle": "Koherent — Décision requise",
+  "notify.openTasks": "Ouvrir Tasks"
 }

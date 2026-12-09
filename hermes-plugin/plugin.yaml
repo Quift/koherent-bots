@@ -1,0 +1,32 @@
+manifest_version: 2
+name: koherent
+label: "Koherent Life OS"
+version: 0.1.0
+description: "Two-way bridge between Hermes 1.0 (Olympus) kanban.db and Koherent Life OS (work.koherent.se), plus the koherent_notify multi-device Omarchy desktop and GrapheneOS notification tool."
+author: "Pierre-Emil & Koherent"
+license: MIT
+homepage: https://github.com/Quift/koherent-bots
+requires_hermes: ">=1.0"
+tags:
+  - kanban
+  - omarchy
+  - notifications
+  - tasks
+  - automation
+provides_tools:
+  - koherent_notify
+  - koherent_sync
+provides_hooks:
+  - on_kanban_dispatch_tick
+  - on_kanban_worker_exited
+config_schema:
+  koherent_bin:
+    type: str
+    label: "Koherent binary path"
+    default: "/home/pierre-emil/.local/bin/koherent"
+    description: "Absolute path to the koherent CLI binary."
+  sync_interval_seconds:
+    type: int
+    label: "Tick sync interval (seconds)"
+    default: 15
+    description: "Minimum seconds between automatic kanban.db <-> koherent.db syncs on dispatch ticks."

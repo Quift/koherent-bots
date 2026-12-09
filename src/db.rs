@@ -280,13 +280,42 @@ impl Database {
                 expires_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS notifications (
+                id TEXT PRIMARY KEY,
+                sender_id TEXT NOT NULL REFERENCES actors(id),
+                recipient_id TEXT NOT NULL,
+                urgency TEXT NOT NULL DEFAULT 'normal' CHECK(urgency IN ('low','normal','critical')),
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                glyph TEXT,
+                sticky INTEGER NOT NULL DEFAULT 0,
+                case_id TEXT REFERENCES cases(id) ON DELETE SET NULL,
+                action_kind TEXT,
+                replace_key TEXT,
+                read_at TEXT,
+                delivered_desktop_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status);
             CREATE INDEX IF NOT EXISTS idx_cases_assignee ON cases(assignee_id);
             CREATE INDEX IF NOT EXISTS idx_cases_project ON cases(project_id);
             CREATE INDEX IF NOT EXISTS idx_tasks_case ON tasks(case_id);
             CREATE INDEX IF NOT EXISTS idx_tasks_ooda_doc ON tasks(ooda_doc_id);
+            CREATE INDEX IF NOT EXISTS idx_notifs_recipient ON notifications(recipient_id, read_at);
             ",
         )?;
+        // Idempotent migration for existing SQLite databases created in E1–E6:
+        let has_hermes_col: bool = self
+            .conn
+            .prepare("PRAGMA table_info(cases)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "hermes_task_id");
+        if !has_hermes_col {
+            self.conn
+                .execute("ALTER TABLE cases ADD COLUMN hermes_task_id TEXT", [])?;
+        }
         self.seed_default_actors()?;
         Ok(())
     }
@@ -541,8 +570,8 @@ impl Database {
         })
     }
 
-    /// Writes `bar-<actor>.json` snapshots in place beside the SQLite file so the Omarchy Bar's
-    /// `FileView { watchChanges: true }` updates instantaneously with zero polling.
+    /// Writes `bar-<actor>.json` AND `calendar-<actor>.ics` snapshots in place beside the SQLite file
+    /// so the Omarchy `Tasks` panel and `Intemporel` bar calendar update instantaneously with zero polling.
     pub fn write_bar_snapshots(&self) -> Result<()> {
         let Some(ref dir) = self.snapshot_dir else {
             return Ok(());
@@ -551,8 +580,10 @@ impl Database {
             if let Some(actor) = self.get_actor(human)? {
                 let summary = self.build_summary(&actor)?;
                 let json = serde_json::to_string_pretty(&summary)?;
-                let target = dir.join(format!("bar-{human}.json"));
-                std::fs::write(&target, json)?;
+                std::fs::write(dir.join(format!("bar-{human}.json")), json)?;
+                if let Ok(ics) = crate::caldav::build_icalendar_feed(self, &actor) {
+                    let _ = std::fs::write(dir.join(format!("calendar-{human}.ics")), ics);
+                }
             }
         }
         Ok(())
@@ -838,6 +869,8 @@ impl Database {
                 priority = excluded.priority,
                 owner_id = excluded.owner_id,
                 visibility = excluded.visibility,
+                due_at = COALESCE(excluded.due_at, cases.due_at),
+                completed_at = CASE WHEN excluded.status = 'closed' THEN excluded.completed_at ELSE cases.completed_at END,
                 body_md = excluded.body_md,
                 vault_path = excluded.vault_path,
                 updated_at = excluded.updated_at",
@@ -904,6 +937,7 @@ impl Database {
             vault_path: row.get(22)?,
             created_at: row.get(23)?,
             updated_at: row.get(24)?,
+            hermes_task_id: row.get(25)?,
         })
     }
 
@@ -911,7 +945,8 @@ impl Database {
         SELECT id, project_id, pillar_id, title, status, status_detail, priority,
                owner_id, assignee_id, visibility, agent_state, gate_prompt, workflow_ref,
                lock_session, lock_acquired_at, is_now, planned_start, planned_end, due_at,
-               completed_at, estimated_minutes, body_md, vault_path, created_at, updated_at
+               completed_at, estimated_minutes, body_md, vault_path, created_at, updated_at,
+               hermes_task_id
         FROM cases
     ";
 
@@ -1418,6 +1453,18 @@ impl Database {
             }
         }
 
+        let active_cases_preview: Vec<Case> = all_open
+            .iter()
+            .filter(|c| c.status != Status::Parked)
+            .take(40)
+            .cloned()
+            .collect();
+        let unread_notifications = self.list_unread_notifications(viewer).unwrap_or_default();
+        let unread_notifications_count = unread_notifications.len();
+        let hermes_cards = crate::hermes1::read_hermes1_cards_snapshot(
+            &crate::hermes1::default_hermes_kanban_db(),
+        );
+
         Ok(SummaryPayload {
             actor_id: viewer.id.clone(),
             now_case,
@@ -1433,6 +1480,10 @@ impl Database {
             active_agent_runs,
             today_scheduled_cases,
             doc_health,
+            active_cases_preview,
+            unread_notifications,
+            unread_notifications_count,
+            hermes_cards,
         })
     }
 }

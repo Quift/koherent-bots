@@ -472,6 +472,32 @@ fn import_case_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<
         .cloned()
         .unwrap_or_else(|| ts.to_string());
 
+    let latest_done_date = body
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let idx = trimmed.rfind("(done ")?;
+            if !trimmed.ends_with(')') {
+                return None;
+            }
+            let d = trimmed[idx + 6..trimmed.len() - 1].trim();
+            (d.len() >= 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-')
+                .then(|| d[..10].to_string())
+        })
+        .max();
+
+    let completed_at = if status == Status::Closed {
+        fm.get("closed")
+            .or_else(|| fm.get("completed"))
+            .or_else(|| fm.get("updated"))
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or(latest_done_date)
+            .or_else(|| Some(created_at.clone()))
+    } else {
+        None
+    };
+
     let case = Case {
         id: stem.to_string(),
         project_id: project_id.clone(),
@@ -496,14 +522,11 @@ fn import_case_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<
         planned_start: None,
         planned_end: None,
         due_at: fm.get("deadline").filter(|s| !s.is_empty()).cloned(),
-        completed_at: if status == Status::Closed {
-            Some(updated_at.clone())
-        } else {
-            None
-        },
+        completed_at,
         estimated_minutes: None,
         body_md: body.to_string(),
         vault_path: Some(path.display().to_string()),
+        hermes_task_id: None,
         created_at,
         updated_at,
     };

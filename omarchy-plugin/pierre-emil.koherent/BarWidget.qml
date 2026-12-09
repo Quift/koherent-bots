@@ -22,23 +22,68 @@ BarWidget {
     return "pierre-emil"
   }
   readonly property string koherentBin: homeDir + "/.local/bin/koherent"
+  readonly property string koherentAppBin: homeDir + "/.local/bin/koherent-app"
   readonly property string stateFilePath: homeDir + "/.local/share/koherent/bar-" + actorId + ".json"
 
   property string nowId: ""
   property string nowTitle: ""
   property string nowPriority: ""
   property int gateCount: 0
+  property int unreadCount: 0
+  property int criticalNotifCount: 0
+  property int attentionCount: 0
+  property int hermesWaitingCount: 0
   property int agentRunCount: 0
   property int openCount: 0
   property int freshDocs: 0
   property int staleDocs: 0
-  property var tasksList: []
-  property var gatesList: []
-  property var notifiedGates: ({})
-  property bool initialLoadComplete: false
-  property bool popupOpen: false
 
-  function close() { popupOpen = false }
+  property var tasksList: []
+  property var todayCasesList: []
+  property var casesList: []
+  property var gatesList: []
+  property var hermesCardsList: []
+  property var notificationsList: []
+
+  property var notifiedGates: ({})
+  property var deliveredNotifKeys: ({})
+  property bool initialLoadComplete: false
+
+  readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
+  readonly property real openPanelIndicatorWidth: button.labelWidth
+  readonly property real openPanelIndicatorHeight: Math.max(Style.space(10), Math.round(Style.bar.iconSlot * 0.55))
+  readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+
+  function open() {
+    if (panelLoader.item) panelLoader.item.open()
+  }
+
+  function close() {
+    if (panelLoader.item) panelLoader.item.close()
+  }
+
+  function togglePanel() {
+    if (panelLoader.item) panelLoader.item.toggle()
+  }
+
+  function closeForPopoutSwitch() {
+    if (panelLoader.item) panelLoader.item.closeForPopoutSwitch()
+  }
+
+  function t(key) { return strings.t(key) }
+  function tn(key, n) { return strings.tn(key, n) }
+
+  function injectPanel() {
+    var target = panelLoader.item
+    if (!target) return
+    if ("bar" in target) target.bar = root.bar
+    if ("settings" in target) target.settings = root.settings
+    if ("anchorItem" in target) target.anchorItem = button
+    if ("hostWidget" in target) target.hostWidget = root
+  }
+
+  onBarChanged: injectPanel()
+  onSettingsChanged: injectPanel()
 
   Commons.Translations {
     id: strings
@@ -54,6 +99,13 @@ BarWidget {
     onLoaded: root.applySummary(text())
   }
 
+  Timer {
+    interval: 45000
+    running: true
+    repeat: true
+    onTriggered: root.syncHermesQuiet()
+  }
+
   function applySummary(rawContent) {
     var parsed = KoherentModel.parseSummary(rawContent)
     if (!parsed) return
@@ -62,29 +114,135 @@ BarWidget {
     root.nowTitle = parsed.nowTitle
     root.nowPriority = parsed.nowPriority
     root.tasksList = parsed.tasks
+    root.todayCasesList = parsed.todayCases
+    root.casesList = parsed.cases
     root.gatesList = parsed.gates
     root.gateCount = parsed.gateCount
+    root.hermesCardsList = parsed.hermesCards
+    root.hermesWaitingCount = parsed.hermesWaitingCount
+    root.notificationsList = parsed.notifications
+    root.unreadCount = parsed.unreadCount
+    root.criticalNotifCount = parsed.criticalNotifCount
+    root.attentionCount = parsed.attentionCount
     root.agentRunCount = parsed.agentRunCount
     root.openCount = parsed.openCount
     root.freshDocs = parsed.freshDocs
     root.staleDocs = parsed.staleDocs
 
-    var seen = ({})
+    // Deliver any newly queued multi-device agent notifications (`koherent_notify`) to Omarchy desktop
+    var nextDelivered = ({})
+    for (var n = 0; n < parsed.notifications.length; n++) {
+      var notif = parsed.notifications[n]
+      var dKey = notif.id + ":" + notif.createdAt
+      nextDelivered[dKey] = true
+      if (!notif.deliveredDesktop && !root.deliveredNotifKeys[dKey]) {
+        root.deliverDesktopNotification(notif)
+      }
+    }
+    root.deliveredNotifKeys = nextDelivered
+
+    var seenGates = ({})
     for (var i = 0; i < parsed.gates.length; i++) {
       var gate = parsed.gates[i]
-      seen[gate.id] = true
-      if (root.initialLoadComplete && !root.notifiedGates[gate.id]) {
+      seenGates[gate.id] = true
+      if (root.initialLoadComplete && !root.notifiedGates[gate.id] && parsed.notifications.length === 0) {
         root.sendGateNotification(gate)
       }
     }
-    root.notifiedGates = seen
+    root.notifiedGates = seenGates
     root.initialLoadComplete = true
+  }
+
+  function deliverDesktopNotification(notif) {
+    var notifyBin = root.omarchyPath + "/bin/omarchy-notification-send"
+    var urg = (notif.urgency === "low" || notif.urgency === "critical") ? notif.urgency : "normal"
+    var args = [notifyBin, "--app-name", "Tasks", "-u", urg]
+    if (notif.glyph) {
+      args.push("-g", notif.glyph)
+    }
+    if (notif.sticky) {
+      args.push("--sticky")
+    }
+    args.push(KoherentModel.neutralizeMarkup(notif.title, 96))
+    if (notif.body) {
+      args.push(KoherentModel.neutralizeMarkup(notif.body, 180))
+    }
+    if (notif.actionKind === "approve_gate" && notif.caseId && KoherentModel.isValidId(notif.caseId)) {
+      args.push(
+        "--action",
+        strings.t("panel.approve"),
+        root.koherentBin,
+        "--actor",
+        root.actorId,
+        "hermes",
+        "reply",
+        notif.caseId,
+        "--message",
+        "Approved"
+      )
+    }
+    args.push(
+      "--action",
+      strings.t("notify.openTasks"),
+      "omarchy-shell",
+      "shell",
+      "summon",
+      "pierre-emil.koherent",
+      "{}"
+    )
+    Quickshell.execDetached(args)
+    if (KoherentModel.isValidId(notif.id)) {
+      Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "notifications", "ack-desktop", notif.id])
+    }
   }
 
   function sendGateNotification(gate) {
     var notifyBin = root.omarchyPath + "/bin/omarchy-notification-send"
     var body = gate.title + (gate.prompt ? " — " + gate.prompt : "")
-    Quickshell.execDetached([notifyBin, strings.t("notify.gateTitle"), KoherentModel.neutralizeMarkup(body, 140)])
+    Quickshell.execDetached([
+      notifyBin,
+      "--app-name",
+      "Tasks",
+      "-u",
+      "critical",
+      "--sticky",
+      strings.t("notify.gateTitle"),
+      KoherentModel.neutralizeMarkup(body, 140),
+      "--action",
+      strings.t("notify.openTasks"),
+      "omarchy-shell",
+      "shell",
+      "summon",
+      "pierre-emil.koherent",
+      "{}"
+    ])
+  }
+
+  function quickAddCase(rawTitle, sendToHermes) {
+    var cleanTitle = KoherentModel.neutralizeMarkup(rawTitle, 140)
+    if (!cleanTitle) return
+    var assignee = sendToHermes ? "hermes" : root.actorId
+    Quickshell.execDetached([
+      root.koherentBin,
+      "--actor",
+      root.actorId,
+      "add",
+      cleanTitle,
+      "--priority",
+      "high",
+      "--assignee",
+      assignee
+    ])
+    if (sendToHermes) {
+      syncDelayTimer.restart()
+    }
+  }
+
+  Timer {
+    id: syncDelayTimer
+    interval: 350
+    repeat: false
+    onTriggered: root.syncHermesQuiet()
   }
 
   function toggleTask(taskId) {
@@ -92,43 +250,94 @@ BarWidget {
     Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "task", "toggle", taskId])
   }
 
-  function approveGate(caseId) {
+  function setFocusCase(caseId) {
     if (!KoherentModel.isValidId(caseId)) return
-    Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "resolve-gate", caseId, "--decision", "Approved from Omarchy Bar"])
+    Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "now", caseId])
   }
 
-  function runOodaScan() {
+  function dispatchToHermes(caseId) {
+    if (!KoherentModel.isValidId(caseId)) return
+    Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "hermes", "dispatch", caseId])
+  }
+
+  function replyHermes(caseOrHermesId, rawMessage) {
+    if (!KoherentModel.isValidId(caseOrHermesId)) return
+    var msg = KoherentModel.neutralizeMarkup(rawMessage, 240)
+    if (!msg) return
+    Quickshell.execDetached([
+      root.koherentBin,
+      "--actor",
+      root.actorId,
+      "hermes",
+      "reply",
+      caseOrHermesId,
+      "--message",
+      msg
+    ])
+  }
+
+  function closeCase(caseId) {
+    if (!KoherentModel.isValidId(caseId)) return
+    Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "close", caseId, "--outcome", "Completed from Tasks panel"])
+  }
+
+  function approveGate(caseId) {
+    if (!KoherentModel.isValidId(caseId)) return
+    Quickshell.execDetached([
+      root.koherentBin,
+      "--actor",
+      root.actorId,
+      "hermes",
+      "reply",
+      caseId,
+      "--message",
+      "Approved from Omarchy Tasks panel"
+    ])
+  }
+
+  function dismissNotification(idOrAll) {
+    if (idOrAll !== "all" && !KoherentModel.isValidId(idOrAll)) return
+    Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "notifications", "dismiss", idOrAll])
+  }
+
+  function syncHermesQuiet() {
+    Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "hermes", "sync"])
+  }
+
+  function syncAll() {
+    Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "hermes", "sync"])
     Quickshell.execDetached([root.koherentBin, "--actor", root.actorId, "ooda", "scan"])
   }
 
+  function launchDesktopApp() {
+    root.close()
+    Quickshell.execDetached([root.koherentAppBin])
+  }
+
   readonly property string barGlyph: {
-    if (root.gateCount > 0) return "\u{F0028}"
+    if (root.attentionCount > 0 || root.hermesWaitingCount > 0) return "\u{F0028}"
+    if (root.agentRunCount > 0) return "\u{F06A9}"
     if (root.nowTitle !== "") return "\u{F012C}"
     return "\u{F0131}"
   }
 
-  readonly property string clippedNowTitle: {
-    var clean = KoherentModel.neutralizeMarkup(root.nowTitle, 34)
-    return clean
-  }
-
   readonly property string barLabel: {
-    var parts = [root.barGlyph]
-    if (root.clippedNowTitle !== "") {
-      parts.push(root.clippedNowTitle)
-    } else if (root.openCount > 0) {
-      parts.push(Commons.I18n.formatNumber(root.openCount))
-    }
-    if (root.gateCount > 0) {
-      parts.push("!" + Commons.I18n.formatNumber(root.gateCount))
+    var urgentTotal = root.gateCount + root.unreadCount
+    var parts = [root.barGlyph, strings.t("bar.title")]
+    if (root.attentionCount > 0) {
+      parts.push("!" + Commons.I18n.formatNumber(root.attentionCount))
+    } else if (urgentTotal > 0) {
+      parts.push(Commons.I18n.formatNumber(urgentTotal))
+    } else if (root.agentRunCount > 0) {
+      parts.push("•" + Commons.I18n.formatNumber(root.agentRunCount))
     }
     return parts.join("  ")
   }
 
   readonly property string safeTooltip: {
-    if (root.gateCount > 0) {
+    if (root.attentionCount > 0) {
       return KoherentModel.neutralizeMarkup(
-        strings.tn("bar.tooltipGates", root.gateCount).arg(Commons.I18n.formatNumber(root.gateCount)),
+        strings.tn("bar.tooltipGates", root.attentionCount).arg(Commons.I18n.formatNumber(root.attentionCount)),
         140
       )
     }
@@ -141,234 +350,42 @@ BarWidget {
     return KoherentModel.neutralizeMarkup(strings.t("bar.tooltipIdle"), 140)
   }
 
+  Loader {
+    id: panelLoader
+    active: true
+    source: Qt.resolvedUrl("Panel.qml")
+    visible: false
+    onLoaded: {
+      root.injectPanel()
+      Qt.callLater(root.injectPanel)
+    }
+  }
+
+  ShellIpc {
+    target: "pierre-emil.koherent"
+
+    function refresh(): void { root.syncAll() }
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.togglePanel() }
+  }
+
   WidgetButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    active: root.gateCount > 0
+    active: root.attentionCount > 0
     text: root.barLabel
-    tooltipText: root.popupOpen ? "" : root.safeTooltip
+    tooltipText: root.opened ? "" : root.safeTooltip
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
-        root.runOodaScan()
+        root.syncAll()
+      } else if (mouseButton === Qt.MiddleButton) {
+        root.launchDesktopApp()
       } else {
-        root.popupOpen = !root.popupOpen
-      }
-    }
-  }
-
-  PopupCard {
-    id: popup
-    anchorItem: root
-    bar: root.bar
-    owner: root
-    open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
-    contentHeight: popup.fittedContentHeight(column.implicitHeight)
-
-    Column {
-      id: column
-      width: parent.width
-      spacing: Style.space(10)
-
-      Row {
-        width: parent.width
-        spacing: Style.space(8)
-
-        Text {
-          textFormat: Text.PlainText
-          text: strings.t("popup.header")
-          color: Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.subtitle
-          font.bold: true
-        }
-
-        Text {
-          textFormat: Text.PlainText
-          text: "·  @" + KoherentModel.neutralizeMarkup(root.actorId, 24)
-          color: Qt.darker(Commons.Color.popups.text, 1.45)
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          anchors.verticalCenter: parent.verticalCenter
-        }
-      }
-
-      Column {
-        width: parent.width
-        spacing: Style.space(4)
-
-        Text {
-          textFormat: Text.PlainText
-          text: strings.t("popup.nowHeading")
-          color: Qt.darker(Commons.Color.popups.text, 1.5)
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          font.bold: true
-        }
-
-        Text {
-          width: parent.width
-          textFormat: Text.PlainText
-          text: root.nowTitle !== "" ? KoherentModel.neutralizeMarkup(root.nowTitle, 90) : strings.t("popup.noFocus")
-          color: Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.body
-          font.bold: root.nowTitle !== ""
-          wrapMode: Text.WordWrap
-        }
-
-        Repeater {
-          model: root.tasksList
-
-          Rectangle {
-            required property var modelData
-            width: column.width
-            height: taskText.implicitHeight + Style.space(8)
-            radius: Math.min(4, Style.cornerRadius)
-            color: taskMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.08) : "transparent"
-
-            Text {
-              id: taskText
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.margins: Style.space(4)
-              anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: (parent.modelData.done ? "[x]  " : "[ ]  ") + parent.modelData.title
-              color: parent.modelData.done ? Qt.darker(Commons.Color.popups.text, 1.5) : Commons.Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              elide: Text.ElideRight
-            }
-
-            MouseArea {
-              id: taskMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.toggleTask(parent.modelData.id)
-            }
-          }
-        }
-      }
-
-      Column {
-        width: parent.width
-        spacing: Style.space(6)
-        visible: root.gateCount > 0
-
-        Text {
-          textFormat: Text.PlainText
-          text: strings.t("popup.gatesHeading")
-          color: Commons.Color.urgent
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          font.bold: true
-        }
-
-        Repeater {
-          model: root.gatesList
-
-          Rectangle {
-            required property var modelData
-            width: column.width
-            height: gateCol.implicitHeight + Style.space(12)
-            radius: Math.min(4, Style.cornerRadius)
-            color: Qt.rgba(1, 0.25, 0.25, 0.12)
-
-            Column {
-              id: gateCol
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              anchors.margins: Style.space(6)
-              spacing: Style.space(4)
-
-              Text {
-                width: parent.width
-                textFormat: Text.PlainText
-                text: modelData.title
-                color: Commons.Color.popups.text
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                elide: Text.ElideRight
-              }
-
-              Text {
-                width: parent.width
-                textFormat: Text.PlainText
-                visible: modelData.prompt !== ""
-                text: modelData.prompt
-                color: Qt.darker(Commons.Color.popups.text, 1.2)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
-              }
-
-              Rectangle {
-                width: approveLabel.implicitWidth + Style.space(14)
-                height: approveLabel.implicitHeight + Style.space(6)
-                radius: Math.min(4, Style.cornerRadius)
-                color: approveArea.containsMouse ? Commons.Color.accent : Qt.darker(Commons.Color.accent, 1.15)
-
-                Text {
-                  id: approveLabel
-                  anchors.centerIn: parent
-                  textFormat: Text.PlainText
-                  text: strings.t("popup.approve")
-                  color: Commons.Color.background
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                }
-
-                MouseArea {
-                  id: approveArea
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.approveGate(modelData.id)
-                }
-              }
-            }
-          }
-        }
-      }
-
-      Row {
-        width: parent.width
-        spacing: Style.space(10)
-
-        Text {
-          textFormat: Text.PlainText
-          text: strings.tn("popup.openCases", root.openCount).arg(Commons.I18n.formatNumber(root.openCount))
-          color: Qt.darker(Commons.Color.popups.text, 1.35)
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-        }
-
-        Text {
-          textFormat: Text.PlainText
-          visible: root.agentRunCount > 0
-          text: "·  " + strings.tn("popup.agentRuns", root.agentRunCount).arg(Commons.I18n.formatNumber(root.agentRunCount))
-          color: Commons.Color.accent
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-        }
-
-        Text {
-          textFormat: Text.PlainText
-          text: "·  " + (
-            root.staleDocs > 0
-              ? strings.tn("popup.docsStale", root.staleDocs).arg(Commons.I18n.formatNumber(root.staleDocs))
-              : strings.t("popup.docsFresh").arg(Commons.I18n.formatNumber(root.freshDocs))
-          )
-          color: root.staleDocs > 0 ? Commons.Color.urgent : Qt.darker(Commons.Color.popups.text, 1.35)
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-        }
+        root.togglePanel()
       }
     }
   }
