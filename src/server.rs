@@ -8,6 +8,7 @@ use crate::oidc::{
     resolve_actor_from_claims,
 };
 use crate::ooda::NewDocument;
+use crate::storage::DEFAULT_HEAVY_THRESHOLD_BYTES;
 use crate::webapp::{INDEX_HTML, PWA_ICON_SVG, PWA_MANIFEST_JSON, PWA_SW_JS};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -133,6 +134,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/summary", get(summary_handler))
         .route("/api/v1/projects", get(list_projects_handler))
+        .route("/api/v1/projects/{id}/offload", post(offload_project_handler))
+        .route("/api/v1/projects/{id}/hydrate", post(hydrate_project_handler))
         .route("/api/v1/cases", get(list_cases_handler).post(create_case_handler))
         .route("/api/v1/cases/{id}", get(get_case_handler))
         .route(
@@ -418,6 +421,47 @@ async fn list_projects_handler(
     let actor = authenticate(&state, &db, &headers, None)?;
     let projects = db.list_projects(&actor)?;
     Ok(Json(serde_json::json!({ "ok": true, "projects": projects })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OffloadReq {
+    dry_run: Option<bool>,
+}
+
+fn default_nas_cold_root() -> PathBuf {
+    std::env::var_os("KOHERENT_NAS_COLD_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/zyxel-nas/koherent-cold"))
+}
+
+async fn offload_project_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<OffloadReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let cold_root = default_nas_cold_root();
+    let report = db.offload_project_media(
+        &actor,
+        &id,
+        &cold_root,
+        DEFAULT_HEAVY_THRESHOLD_BYTES,
+        req.dry_run.unwrap_or(false),
+    )?;
+    Ok(Json(serde_json::json!({ "ok": true, "report": report })))
+}
+
+async fn hydrate_project_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let report = db.hydrate_project_media(&actor, &id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "report": report })))
 }
 
 #[derive(Debug, Default, Deserialize)]

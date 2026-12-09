@@ -5,5 +5,6 @@ pub mod models;
 pub mod oidc;
 pub mod ooda;
 pub mod server;
+pub mod storage;
 pub mod vault;
 pub mod webapp;

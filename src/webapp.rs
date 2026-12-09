@@ -487,7 +487,13 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
     function renderProjects() {
       document.getElementById("projectsList").innerHTML = state.projects.map(p => {
-        const tierClass = p.storage_tier === "cold_nas" ? "warn" : "ok";
+        const isCold = p.storage_tier === "cold_nas";
+        const tierClass = isCold ? "warn" : "ok";
+        const actionBtn = p.products_dir
+          ? (isCold
+              ? `<button class="primary" onclick="hydrateProject('${esc(p.id)}')">Hydrate to SSD</button>`
+              : `<button onclick="offloadProject('${esc(p.id)}')">Offload Heavy Media → NAS</button>`)
+          : "";
         return `
           <div class="case-row">
             <div>
@@ -496,6 +502,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
               <strong style="margin-left:6px;">${esc(p.title)}</strong>
               ${p.products_dir ? `<div style="color:var(--muted);font-size:12px;">${esc(p.products_dir)}</div>` : ''}
             </div>
+            <div>${actionBtn}</div>
           </div>
         `;
       }).join("");
@@ -541,6 +548,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     }
     async function verifyDoc(id) { await api(`/api/v1/documents/${encodeURIComponent(id)}/verify`, { method: "POST" }); await refreshAll(); }
     async function triggerOodaScan() { await api("/api/v1/ooda/scan", { method: "POST" }); await refreshAll(); }
+    async function offloadProject(id) { await api(`/api/v1/projects/${encodeURIComponent(id)}/offload`, { method: "POST", body: JSON.stringify({ dry_run: false }) }); await refreshAll(); }
+    async function hydrateProject(id) { await api(`/api/v1/projects/${encodeURIComponent(id)}/hydrate`, { method: "POST" }); await refreshAll(); }
 
     async function submitNewCase(ev) {
       ev.preventDefault();

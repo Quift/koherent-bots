@@ -5,6 +5,7 @@ use koherent::mcp::run_mcp_stdio;
 use koherent::models::{AgentState, CaseFilter, NewCase, Priority, Status, Visibility};
 use koherent::ooda::NewDocument;
 use koherent::server::{AppState, build_router};
+use koherent::storage::DEFAULT_HEAVY_THRESHOLD_BYTES;
 use koherent::vault::import_vault;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -148,6 +149,12 @@ enum Commands {
         action: TokenCommands,
     },
 
+    /// Hot/Cold media tiering (BLAKE3 verify-before-evict) and hourly Zyxel NAS backups
+    Storage {
+        #[command(subcommand)]
+        action: StorageCommands,
+    },
+
     /// Non-destructively import Pillars, Goals, Contracts, Projects, Cases & Tasks from Vault
     ImportVault {
         #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
@@ -233,6 +240,42 @@ enum TokenCommands {
         for_actor: String,
         #[arg(long, default_value = "default")]
         label: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StorageCommands {
+    /// Offload heavy files (>=10 MiB, preserving .md/text) for a project to the Zyxel NAS cold folder
+    Offload {
+        project_id: String,
+        #[arg(long, env = "KOHERENT_NAS_COLD_DIR", default_value = "/mnt/zyxel-nas/koherent-cold")]
+        nas_cold_dir: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_HEAVY_THRESHOLD_BYTES)]
+        threshold_bytes: u64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Re-hydrate cold NAS media files for a project back onto local storage with BLAKE3 verification
+    Hydrate {
+        project_id: String,
+    },
+    /// Sweep closed/parked projects older than grace_days (default 7d) to the Zyxel NAS
+    Sweep {
+        #[arg(long, env = "KOHERENT_NAS_COLD_DIR", default_value = "/mnt/zyxel-nas/koherent-cold")]
+        nas_cold_dir: PathBuf,
+        #[arg(long, default_value_t = 7)]
+        grace_days: i64,
+        #[arg(long, default_value_t = DEFAULT_HEAVY_THRESHOLD_BYTES)]
+        threshold_bytes: u64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run online SQLite VACUUM INTO snapshot + incremental backup to the Zyxel NAS
+    Backup {
+        #[arg(long, env = "KOHERENT_NAS_BACKUP_DIR", default_value = "/mnt/zyxel-nas/koherent-backups")]
+        nas_backup_dir: PathBuf,
+        #[arg(long)]
+        watch: Vec<PathBuf>,
     },
 }
 
@@ -621,6 +664,85 @@ async fn main() -> Result<()> {
                     );
                 } else {
                     println!("Token created for '{for_actor}' ({token_id}):\n{raw_token}");
+                }
+            }
+        },
+        Commands::Storage { action } => match action {
+            StorageCommands::Offload {
+                project_id,
+                nas_cold_dir,
+                threshold_bytes,
+                dry_run,
+            } => {
+                let rep = db.offload_project_media(
+                    &actor,
+                    &project_id,
+                    &nas_cold_dir,
+                    threshold_bytes,
+                    dry_run,
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "Offload {} (dry_run={}): {} heavy files offloaded, {} lightweight files kept local, {} bytes reclaimed",
+                        rep.project_id,
+                        rep.dry_run,
+                        rep.files_offloaded,
+                        rep.files_kept_local,
+                        rep.bytes_reclaimed
+                    );
+                }
+            }
+            StorageCommands::Hydrate { project_id } => {
+                let rep = db.hydrate_project_media(&actor, &project_id)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "Hydrated {}: {} heavy files restored ({} bytes)",
+                        rep.project_id, rep.files_restored, rep.bytes_restored
+                    );
+                }
+            }
+            StorageCommands::Sweep {
+                nas_cold_dir,
+                grace_days,
+                threshold_bytes,
+                dry_run,
+            } => {
+                let rep = db.sweep_inactive_project_media(
+                    &actor,
+                    &nas_cold_dir,
+                    grace_days,
+                    threshold_bytes,
+                    dry_run,
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "Storage sweep: {} checked | {} offloaded | {} in {}-day grace window | {} bytes reclaimed",
+                        rep.projects_checked,
+                        rep.projects_offloaded,
+                        rep.projects_in_grace_window,
+                        grace_days,
+                        rep.bytes_reclaimed
+                    );
+                }
+            }
+            StorageCommands::Backup {
+                nas_backup_dir,
+                watch,
+            } => {
+                let rep = db.run_hourly_nas_backup(&actor, &nas_backup_dir, &watch)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "Backup complete -> {} (BLAKE3: {}, files_synced: {}, restic: {})",
+                        rep.db_snapshot_path, rep.db_blake3, rep.files_synced, rep.used_restic
+                    );
                 }
             }
         },
