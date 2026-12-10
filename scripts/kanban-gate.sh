@@ -6,7 +6,8 @@
 # plugin only honours it for this exact commit on a clean tree.
 #
 # Checks: cargo build --release, cargo test, cargo clippy --all-targets -- -D warnings,
-# and (when tests/puls exists) the stdlib tests of the E9b puls sensor.
+# and (when the directories exist) the stdlib tests of the E9b puls sensor (tests/puls) and the
+# E9c relationsradar (tests/relationsradar).
 # `decision` is always "reviewer": a green gate allows asking for review, it never auto-completes.
 # Exit code: 0 = pass, 1 = fail, 2 = unusable tree.
 set -uo pipefail
@@ -43,6 +44,9 @@ run_check "cargo test" cargo test --offline
 run_check "cargo clippy --all-targets -D warnings" cargo clippy --offline --all-targets -- -D warnings
 if [ -d tests/puls ]; then
   run_check "puls sensor tests" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/puls
+fi
+if [ -d tests/relationsradar ]; then
+  run_check "relationsradar tests" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/relationsradar
 fi
 
 printf '{"sha":"%s","status":"%s","decision":"reviewer","ran_at":"%s","checks":[%s],"log":"%s"}\n' \
