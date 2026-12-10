@@ -39,6 +39,20 @@ Built strictly from Omarchy's official C++/Qt6 Quick scaffold (`omarchy-make-app
 
 ---
 
+## 2b. Architecture Decision (2026-12-10): laptops stay primary
+
+**Decision (Pierre-Emil):** `koherent.db` and the Hermes fleet stay on the primary ThinkPad P52 laptops. The living room Lenovo (~12-year-old gaming laptop, doubles as the TV) does **not** become the system host.
+
+**Why:** the P52s are the most capable machines; every client (CLI, Omarchy bar via `bar-*.json`, `koherent-app` via `koherent --json`, Hermes via `HERMES_KANBAN_DB`) reads SQLite locally and has no remote mode, so a server-hosted DB would need a client rewrite for no gain on today's hardware.
+
+**Consequences:**
+- `deploy/` stays as a ready bundle; the server cutover is deferred, not cancelled. If the server is used later, it may only run read-mostly roles (webapp/CalDAV/backup) against a *copy*, never a second writable primary.
+- `koherent gcal sync` runs only on the laptop (one host per Google account, otherwise `gcal_push_map` diverges and Google gets duplicates).
+- NAS backup (`koherent storage backup`) can run from the laptop against the Zyxel share once it is mounted there.
+- **Revisit trigger:** a dedicated always-on machine capable of local LLM inference. That is when hosting DB + Hermes centrally (with a REST client mode, `KOHERENT_URL`) becomes worth it.
+
+---
+
 ## 3. Acceptance Gate ("Klart när")
 
 - `/usr/lib/qt6/bin/qmllint --unqualified disable desktop-app/src/*.qml` reports zero real errors.
