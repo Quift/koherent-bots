@@ -5,7 +5,8 @@
 # The record lives inside git's own directory, so it never dirties the worktree, and the
 # plugin only honours it for this exact commit on a clean tree.
 #
-# Checks: cargo build --release, cargo test, cargo clippy --all-targets -- -D warnings.
+# Checks: cargo build --release, cargo test, cargo clippy --all-targets -- -D warnings,
+# and (when tests/puls exists) the stdlib tests of the E9b puls sensor.
 # `decision` is always "reviewer": a green gate allows asking for review, it never auto-completes.
 # Exit code: 0 = pass, 1 = fail, 2 = unusable tree.
 set -uo pipefail
@@ -40,6 +41,9 @@ run_check() {
 run_check "cargo build --release" cargo build --release --offline
 run_check "cargo test" cargo test --offline
 run_check "cargo clippy --all-targets -D warnings" cargo clippy --offline --all-targets -- -D warnings
+if [ -d tests/puls ]; then
+  run_check "puls sensor tests" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/puls
+fi
 
 printf '{"sha":"%s","status":"%s","decision":"reviewer","ran_at":"%s","checks":[%s],"log":"%s"}\n' \
   "$SHA" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${results%,}" "$LOG" >"$OUT/$SHA.json"

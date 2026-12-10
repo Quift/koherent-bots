@@ -60,6 +60,10 @@ koherent schedule <case> --not-before 2027-01-15    # not_before is the only dat
 koherent unschedule <case>
 koherent next [--lane arbete|liv]       # claims the top ready case in queue order
 
+# E9b puls v2: zero-token sensor (cron `script`), see contracts/e9-prio-queue.md section 9
+python3 scripts/koherent_puls.py --brief morgon|kvall      # brief material (read-only)
+python3 -m unittest discover -s tests/puls                  # sensor tests (stdlib)
+
 # Two-way Hermes 1.0 ("Olympus") unified kanban.db & archivist hook
 koherent hermes sync
 koherent hermes dispatch <case_id> --profile builder

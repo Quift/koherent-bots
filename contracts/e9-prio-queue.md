@@ -264,3 +264,239 @@ Ranked case 2026-06-11-sd-kampanjtidning -> #1 in project 2026-06-11-riks-conten
   PRAGMA foreign_key_check rows=0  integrity_check=ok
 ## live database untouched: cases.rank columns in live=0, case_deps tables in live=0
 ```
+
+---
+
+# Etapp E9b — Puls v2: sensor utan tokens, initiativ utan tjat
+
+**Case:** `2026-12-10-e9-prio-ko-rangordning-beroenden-och-puls-v2` (E9b. Bygger på prio-kön i §1–§5 ovan.)
+**Repository:** `/home/pierre-emil/src/koherent` (gren `wt/e9b-puls`, byggd på `wt/e9a-prio-queue` @ `c4954e4`)
+**Princip (Pierre-Emil 2026-12-10, skill `koherent-puls`):** *Systemet tittar ofta, säger sällan något, har omdöme och går att svara på.* Stagnation är att det högst rankade redo-ärendet inte rör sig. Lågt rankade ärenden som ligger orörda är avsiktligt, inte ett larm.
+
+## 9. Puls v2
+
+### 9.1 Mål och avgränsning
+
+`scripts/koherent_puls.py` är en sensor utan språkmodell (0 tokens), endast Python-stdlib (testat med 3.11 och 3.14), som körs som `script` i ett Hermes-cron-jobb. Den
+
+- läser `koherent.db` **read-only** (`mode=ro` plus `PRAGMA query_only`) och skriver bara sin egen state-fil,
+- räknar ut kön själv (en läs-port av `src/queue.rs`, se 9.2), så att den fungerar både före och efter E9a-migreringen. På en databas utan E9a-kolumnerna (den levande, tills §8 är körd) är alla öppna ärenden `redo`,
+- skriver en rad deterministisk JSON utan tidsstämplar, eller exakt `{"wakeAgent": false}`,
+- avbryter högst en gång per runda.
+
+Den ersätter inte `koherent_state_monitor.py`, den **utökar** den: de tre signalerna därifrån lever vidare som `ooda_drift` (9.3). Det gamla jobbet `koherent-event-dispatcher` (projektledare, pausat) ska förbli pausat när pulsen är på, annars väcks agenten dubbelt för samma sak.
+
+Ingen cron-post skapas, ingen konfiguration ändras och inget skrivs till `koherent.db` eller valvet. Aktiveringen är en människas beslut (9.8).
+
+### 9.2 Kön som sensorn ser
+
+Samma regler som §1–§2 (porten är testad mot dem i `tests/puls/`):
+
+- läge `beroende` > `schemalagt` > `redo`; `not_before` > i dag ger `schemalagt`; en deadline inom 72 h väcker bara `schemalagt` (flaggan `vaknad_av_deadline`);
+- fil från `orgs.bucket` (ärendets org, annars projektets org, annars `arbete`);
+- köordning: effektiv projektrang (bara öppna projekt och bara för ärenden i projektets egen fil), `cases.rank`, `priority`, `created_at`, `id`. **Det är den ordningen som gäller efter rättelsen i `c4954e4`** (projektrang per fil, stängda/parkerade projekt utan rang).
+- **Synlighet:** sensorn bevakar en tittare (`--viewer`, standard `pierre-emil`) och tillämpar `can_view_in_org` som `koherent queue`: privata ärenden som tillhör någon annan och ärenden i en org där tittaren inte är medlem syns varken i signaler eller briefer.
+- Saknas E9a-kolumner eller tabeller (`rank`, `not_before`, `waiting_on`, `waiting_since`, `case_deps`, `events`, `tasks`, …) behandlas de som tomma. Sensorn ändrar aldrig schemat.
+
+### 9.3 Signaler
+
+Sju signaltyper, i den här prioordningen (den viktigaste först). Inom en typ går `arbete` före `liv`, därefter högre nivå, därefter nyckeln. Den första signalen i den ordningen som ska rapporteras blir `interrupt`.
+
+| # | `kind` | Fil | Villkor | Nyckel | Nivå (eskalering) |
+|---|---|---|---|---|---|
+| 1 | `nyss_redo` | ärendets | Ärendet är `redo` nu och var `beroende` eller `schemalagt` vid **förra rundan** (jämfört mot `states` i state-filen). Ett ärende som inte fanns förra rundan räknas inte. Kantutlöst: kommer en gång per övergång. | `nyss_redo:<fil>:<ärende>` | 1 |
+| 2 | `vantar_pa_person` | ärendets | `waiting_on` satt och `waiting_since` äldre än **5 arbetsdagar** (mer än 5, mån–fre, ingen helgdagskalender) | `…:<ärende>` | 1; 2 från 10; 3 från 20 arbetsdagar |
+| 3 | `extern_deadline` | ärendets | `due_at` inom **72 h** i alla öppna lägen (även `beroende`, som flaggan `deadline_blockerad`), eller passerad för högst 7 dygn sedan | `…:<ärende>` | 1; 2 inom 24 h; 3 passerad |
+| 4 | `topp_stillastaende` | filens | Filens **översta `redo`-ärende** har inte rört sig på **3 arbetsdagar** (se rörelse nedan) | `…:<fil>:<ärende>` | 1; 2 från 6; 3 från 10 arbetsdagar |
+| 5 | `gates` | ärendets | Öppet ärende med `agent_state = 'blocked_on_human'` | `…:<ärende>` | 1; 2 när grinden varit öppen 2 arbetsdagar (senaste `case.gate_opened`); 3 från 5 |
+| 6 | `kanban_fast` | – (`lane: null`) | Kort i `tasks` med `status` `blocked` eller `running` och utan heartbeat i över **2 h** (`COALESCE(last_heartbeat_at, started_at, created_at)`) | `…:-:<kort>` | 1; 2 från 12 h; 3 från 48 h |
+| 7 | `ooda_drift` | per fil | De tre signalerna från `koherent_state_monitor.py`: `kontrakt_utan_projekt` (aktiva kontrakt utan projekt), `projekt_klart_for_malrevision` (aktiva projekt där alla ärenden är stängda), `dokument_foraldrat` (OODA-dokument `stale`/`missing`). Inaktiva orgs hoppas över som förut. Samlas till **en signal per delsignal och fil** (`detalj.antal`, fem exempel), så att 40 gamla dokument inte blir 40 signaler | `ooda_drift:<fil>:<delsignal>` | 1; ökar medlemsmängden (nya id) räknas det som eskalering |
+
+**Rörelse (för `topp_stillastaende`).** Senaste av: (a) händelser i `events` med `entity_type='case'` och ärendets id, (b) mtime på `cases.vault_path`, (c) aktivitet på ärendets Kanban-kort (`hermes_task_id`: heartbeat, start, slut). Finns inget alls används `created_at`. **`updated_at` används aldrig**, eftersom `import-vault` skriver om den för varje ärende (skill `koherent-puls`, fallgropar). (c) är ett tillägg mot uppdraget: ett ärende där en agent arbetar via ett kort rör sig, även om varken händelser eller valvfilen har ändrats.
+
+**Arbetsdagar.** Antalet mån–fre-dagar `d` med `start < d <= i dag` (lokala datum). Ingen helgdagskalender (röda dagar räknas som arbetsdagar; det ger i värsta fall en signal för mycket, aldrig en för lite).
+
+**Gamla förfallna deadlines** (äldre än 7 dygn, till exempel Hackathon PubliX 2026-04-24 som är förfallen sedan åtta månader) ger ingen signal. De är skuld att rensa i grooming, inte något som hände nyss. Det är en avvikelse från ordalydelsen "inom 72 h", gjord för att pulsen inte ska larma om gammal skuld (skill `koherent-puls`: "slå inte på pulsen innan groomningen är gjord").
+
+Alla texter i utskriften kommer ur databasen. Inga tidsstämplar skrivs ut, bara tal som `arbetsdagar`, `timmar_kvar`, `timmar_utan_heartbeat`.
+
+### 9.4 Pulsloggen (state)
+
+Fil: `/home/pierre-emil/.local/share/koherent/puls-state.json` (`--state` eller `KOHERENT_PULS_STATE` åsidosätter). Skrivs atomiskt (temp-fil + `os.replace`). Saknas den eller är den trasig eller har en annan `version` börjar sensorn om från tomt (första rundan, se 9.9).
+
+```json
+{
+  "version": 1,
+  "last_round": "2026-12-10T16:30:00+01:00",
+  "states": { "<ärende-id>": "redo|schemalagt|beroende" },
+  "signals": {
+    "vantar_pa_person:arbete:<ärende-id>": {
+      "kind": "vantar_pa_person", "lane": "arbete", "level": 2, "members": [],
+      "first_reported": "2026-12-10T15:30:00+01:00",
+      "last_reported": "2026-12-10T15:30:00+01:00"
+    }
+  },
+  "batched": [
+    { "key": "…", "kind": "…", "lane": "…", "ref": "…", "titel": "…", "niva": 1,
+      "reported_at": "2026-12-10T15:30:00+01:00" }
+  ]
+}
+```
+
+- `states` = lägena vid **förra rundan** (alla synliga öppna ärenden). Det är det `nyss_redo` jämför mot.
+- `signals` = när varje signal senast rapporterades och på vilken nivå (och `members` för samlade signaler). Det är pulsloggen som hindrar tjat.
+- `batched` = det som lades i `batch` och ännu inte hunnit in i en brief; hålls i 7 dygn. Briefarna läser det.
+- Poster i `signals` som inte längre är aktiva rensas efter 14 dygn; en signal som försvinner och kommer tillbaka inom 3 dygn tas alltså inte upp igen.
+
+**Anti-tjat-regeln.** En aktiv signal rapporteras bara om den är (a) ny, (b) **eskalerad** (högre `niva`, eller för samlade signaler nya id i `members`) eller (c) senast rapporterad för minst **3 dygn** sedan (72 h). Annars hoppas den över. Samma regel gäller `batch`.
+
+Skrivs state-filen inte (fel rättigheter, full disk) skrivs inget ut utom `{"wakeAgent": false}`, felet går till stderr och exitkoden är 2. Skälet: signaler som inte kan kommas ihåg skulle upprepas varje runda, och en felande cron-körning syns på `hermes cron list`.
+
+### 9.5 Tysta timmar
+
+Utanför **07:00–18:59 måndag–fredag** (lokal tid) och hela helgen skriver en vanlig runda exakt `{"wakeAgent": false}`, öppnar inte databasen och rör inte state-filen. Då är `states` oförändrat, och nästa morgonrunda ser allt som hänt under natten och helgen (till exempel ett beroende som stängts är fortfarande `nyss_redo` måndag 07:00). Brief-läget och `--baseline` är inte bundna till tysta timmar (de startas uttryckligen).
+
+### 9.6 Utskrift
+
+En rad, `sort_keys`, utan tidsstämplar.
+
+- Inget nytt att rapportera: exakt `{"wakeAgent": false}`.
+- Annars: `{"batch": [Signal, …], "interrupt": Signal, "wakeAgent": true}`.
+  - `interrupt`: **högst en** signal, den viktigaste (9.3-ordningen).
+  - `batch`: övriga nya signaler, i samma ordning. Agenten tar inte upp dem nu; de går till morgonbriefen eller dagsavslutet (loggas i `batched`, se 9.7).
+- `Signal` = `{ "kind", "lane" (arbete|liv|null), "ref" (ärende-/kort-id eller delsignal), "titel", "niva", "detalj": {…} }`.
+
+`koherent_puls.py [--db P] [--state P] [--now ISO] [--viewer ID] [--brief morgon|kvall] [--baseline]`. Databassökväg: `--db`, annars `KOHERENT_DB`, `HERMES_KANBAN_DB`, `~/.local/share/koherent/koherent.db`. Går databasen inte att öppna skrivs `{"wakeAgent": false}` och ett meddelande till stderr.
+
+### 9.7 Brief-läge
+
+`koherent_puls.py --brief morgon|kvall` är bara läsning (ingen state skrivs) och ger alltid `wakeAgent: true` med underlag till jobbets agent. Jobben `koherent_puls_morgon.py` och `koherent_puls_kvall.py` är tre-radiga ingångar, eftersom ett cron-`script` är en fil utan argument.
+
+**`morgon`** (fält i bokstavsordning i utskriften):
+
+| Fält | Innehåll |
+|---|---|
+| `toppen` | Per fil det översta `redo`-ärendet: `id, titel, lane, position, prioritet, projekt, flaggor, arbetsdagar_utan_rorelse` (eller `null`) |
+| `kon` | Antal `redo/schemalagt/beroende` per fil |
+| `vaknat` | Ärenden som är `redo` nu men inte var det "i går morse" (07:00 föregående arbetsdag; över en helg fredag): `not_before` har passerats (`orsak: not_before`), ett beroende har stängts (`beroende_klart`, via `case.closed` eller `completed_at`), ett beroende har tagits bort (`beroende_borttaget`) eller en deadline har väckt det (`deadline`) |
+| `vantar_pa_pierre_emil` | `gates`: öppna ärenden med `blocked_on_human` (med `fraga`); `kort`: Kanban-kort som är `blocked` med `block_kind` `needs_input`, `capability` eller saknad (inte `dependency`/`transient`) |
+| `batchat` | Det som lades i `batch` sedan i går morse |
+
+**`kvall`**:
+
+| Fält | Innehåll |
+|---|---|
+| `klart_idag` | `arenden`: stängda i dag (händelsen `case.closed` i dag eller `completed_at` = i dag) med fil; `kort`: Kanban-kort som blev `done` i dag |
+| `flyttat_idag` | Dagens `case.ranked`, `project.ranked`, `case.scheduled`, `case.dependency_added`, `case.dependency_removed` i händelseordning, med `fran`/`till`/`not_before`/`beror_pa`/`person` ur payload (§4). Andras privata ärenden utelämnas |
+| `batchat` | Det som lades i `batch` i dag |
+
+### 9.8 Aktivering (körs av projektledaren efter Pierre-Emils godkännande)
+
+Ingenting av detta har körts av E9b-kortet. Förutsättning: grenarna `wt/e9a-prio-queue` och `wt/e9b-puls` är mergade till `main` efter review. Pulsen fungerar också innan E9a-migreringen (§8), men då finns inga ranker, beroenden eller datum och `nyss_redo` är tyst.
+
+```bash
+# 1. Installera skripten i projektledarens skriptmapp (cron kräver att scriptet ligger där)
+cd ~/src/koherent
+install -m755 scripts/koherent_puls.py scripts/koherent_puls_morgon.py scripts/koherent_puls_kvall.py \
+  ~/.hermes/profiles/projektledare/scripts/
+
+# 2. Baslinje: skriv ner dagens signaler som redan rapporterade, så att gammal skuld inte larmar
+#    (kör efter att målen och projekten är groomade; skriver bara puls-state.json)
+python3 ~/.hermes/profiles/projektledare/scripts/koherent_puls.py --baseline
+
+# 3. Pulsrunda: var 30:e minut 07:00-18:30 vardagar. Agenten väcks bara när skriptet skriver wakeAgent:true
+hermes --profile projektledare cron create '*/30 7-18 * * 1-5' \
+  'Pulsen har hittat något nytt (skriptets JSON finns ovan). Ta bara upp `interrupt`: en signal, den viktigaste. Agera inom autonomitrappan: fritt är att läsa, analysera, uppdatera status_detail, lägga uppgifter i befintliga ärenden, skapa agentkort i befintliga projekt och skriva Gmail-utkast. Fråga via gate vid nya projekt eller mål, att stänga eller parkera ärenden och allt externt eller som rör pengar. Skicka aldrig mejl och flippa aldrig mål eller kontrakt till active. Skriv 2-4 meningar i inkorgen: vad som har ändrats, vad du gjorde, vad du föreslår. Nämn inte `batch` nu, den går till morgonbriefen och dagsavslutet. Hitta aldrig på måldatum.' \
+  --name koherent-puls --script koherent_puls.py --deliver inbox --timezone Europe/Stockholm --skill koherent-puls
+
+# 4. Morgonbrief och dagsavslut (vardagar; skripten skriver brief-underlaget, agenten formulerar)
+hermes --profile projektledare cron create '30 7 * * 1-5' \
+  'Skriv morgonbriefen av skriptets JSON ovan: det översta redo-ärendet per fil (arbete, liv), det som har vaknat sedan i går, det som väntar på Pierre-Emil (gates och kort) och det som batchats. Max en skärm, rekommendera en sak att börja med. Hitta aldrig på måldatum.' \
+  --name koherent-puls-morgon --script koherent_puls_morgon.py --deliver inbox --timezone Europe/Stockholm --skill koherent-puls
+hermes --profile projektledare cron create '30 17 * * 1-5' \
+  'Skriv dagsavslutet av skriptets JSON ovan: vad som blev klart i dag, vad som har flyttats i kön och det som batchats i dag. Kort. Hitta aldrig på måldatum.' \
+  --name koherent-puls-kvall --script koherent_puls_kvall.py --deliver inbox --timezone Europe/Stockholm --skill koherent-puls
+```
+
+Tider och kadens är förslag att godkänna. Cron-uttrycket `*/30 7-18 * * 1-5` kör sista rundan 18:30; skriptets egen tysta-timmar-regel (9.5) gäller ändå om uttrycket senare ändras. Det pausade jobbet `daily-morning-concierge` (concierge, 07:30) kan i stället få `--script koherent_puls_morgon.py` via `hermes --profile concierge cron edit c6a7f5c4446f --script koherent_puls_morgon.py`, om Pierre-Emil hellre vill ha en enda morgonrutin.
+
+Avstängning: `hermes --profile projektledare cron pause <id>`. Ingen annan åtgärd behövs (state-filen kan ligga kvar eller tas bort; utan den är nästa runda en första runda, se 9.9).
+
+### 9.9 Första rundan och brus
+
+Utan state-fil är varje aktiv signal ny. Mot dagens levande databas ger första rundan till exempel en `interrupt` om att översta `arbete`-ärendet inte har rört sig på 110 arbetsdagar (bilaga B). Därför finns `--baseline` (steg 2 ovan): den spelar in alla aktuella signaler som redan rapporterade och skriver ut `{"wakeAgent": false}`. Kör den när mål och projekt är groomade (skill `koherent-puls`), annars ger pulsen brus om gammal skuld. `nyss_redo` har ingen första runda att jämföra mot och är därför tyst tills det finns en förra runda.
+
+### 9.10 Klart när
+
+- [x] Avsnittet "E9b Puls v2" finns med alla signaler, state-formatet och aktiveringskommandona
+- [x] `python3 -m unittest discover -s tests/puls` är grönt (52 tester, Python 3.14 och Hermes-venvens 3.11)
+- [x] Prov mot en kopia av den levande databasen: tyst tick och väckande tick (bilaga B)
+- [x] Inga cron-jobb skapade, `config.yaml` orörd, inga skrivningar till `koherent.db` eller valvet, ingen push
+- [x] Commit i `wt/e9b-puls`
+
+### 9.11 Testerna (`tests/puls/test_koherent_puls.py`)
+
+Fixturdatabas med de riktiga kolumnnamnen (och en databas utan E9a-kolumner). De täcker: de tre lägena och deras företräde, deadline-väckning, köordning (projektrang per fil, stängda projekt), synlighet; varje signal på båda sidor om sin gräns (5/6 arbetsdagar, 71/73 h, 119/121 min, 2/3 arbetsdagar utan rörelse, helger räknas inte, `updated_at` ignoreras, mtime och händelser räknas); anti-tjat (inte inom 3 dygn, igen efter 3 dygn, eskalering inom 3 dygn, nya medlemmar i samlad signal, batch upprepas inte); högst ett avbrott i prioordning; `nyss_redo` kantutlöst; tysta timmar (gränserna 06:59/07:00/18:59/19:00, helg, ingen state skriven, databasen öppnas inte, signaler sparas till måndag 07:00); deterministisk utskrift utan tidsstämplar; att sensorn aldrig skriver till databasen (hash och mtime oförändrade, `INSERT`/`DELETE` avvisas); state-filens format; trasig/oskrivbar state; `--baseline`; båda briefarna inklusive måndagsfönstret; och att skriptet bara importerar stdlib (ingen nätverks- eller modell-modul).
+
+Mutanter som testerna fäller (prövade genom att ändra skriptet och köra `python3 -m unittest discover -s tests/puls`; 35 mutanter, alla fällda): borttagen anti-tjat-regel, borttagen eskalering (nivå och nya medlemmar), `REPEAT_DAYS` 2 och 4, mtime ignorerad, tysta timmar 06/20 och helger, `>=` i stället för `>` på 5 arbetsdagar och `> 6`, sista i stället för första som avbrott, deadlinefönster 48/96 h, helger räknade som arbetsdagar, projektrang över filgräns och för stängda projekt, kanbangräns 1/4 h, toppgräns 2/4 dagar, batch inte loggad, `nyss_redo` från alla lägen eller bara `beroende`, omvänd signalordning, deadline som väcker `beroende`, state skriven i tysta timmar, synlighet och orgmedlemskap ignorerade, grindar utan statuskrav, gamla deadlines utan gräns, avstängd nivåeskalering, `updated_at` som rörelse, brieffönstret för `vaknat` och dagens datum för `klart_idag`.
+
+---
+
+## Bilaga B — Prov mot kopior av den levande databasen
+
+Körd 2026-12-10 med `scripts/e9b-prove-on-copy.sh` (E9a-bygget från `wt/e9a-prio-queue` som binär). Skriptet läser den levande `koherent.db` bara via `sqlite3 .backup`, kör sensorn mot **kopior** med en tillfällig state-fil och raderar allt efteråt. Den riktiga `puls-state.json` skapas inte och den levande databasen har fortfarande inte `cases.rank`.
+
+Så här läser man utskriften:
+- **Steg 1** är databasen som den ser ut i dag (ej migrerad, alla 197 öppna synliga ärenden `redo`). **1a** är en väckande tick (en `interrupt` och två i `batch`, eftersom ingen state fanns); **1b** en tyst tick (inget nytt); **1c** en tyst tick på lördagen (tysta timmar, state orörd). Sensorn ändrade inte kopian (hash före och efter).
+- **Steg 2** är kopian migrerad av E9a-binären, med ett rangordnat toppärende, ett beroende, en schemaläggning och en väntan på en person (`waiting_since` satt tillbaka till 2026-11-20, bara i kopian). **2a** väcker med `vantar_pa_person` (14 arbetsdagar, nivå 2) före `topp_stillastaende` och `ooda_drift`. **2b** är tyst. I **2c** stängs ärendet som `B` väntade på, och `B` blir `nyss_redo` (en `interrupt`, tom `batch`). **2d** är tyst igen (kantutlöst). **2e** (fredag 09:00): ärendet som schemalades till 2026-12-11 har vaknat (`nyss_redo` från `schemalagt`); i `batch` ligger `kanban_fast` för det här kortet, eftersom den simulerade klockan har gått 17 timmar sedan dess heartbeat.
+- **Steg 3** är de två briefarna på den migrerade kopian.
+
+```text
+## 0. copy of the live database (read-only .backup; live has 365 cases)
+  columns cases.rank=0 (0 = not migrated), case_deps tables=0
+## 1. the unmigrated copy (the database as it is today)
+-- 1a. Thursday 11:00, first round, no puls-state.json yet  (--now 2026-12-10T11:00:00+01:00)
+  {"batch": [{"detalj": {"arbetsdagar_utan_rorelse": 113, "position": 1}, "kind": "topp_stillastaende", "lane": "liv", "niva": 3, "ref": "2026-04-04-the-great-dump", "titel": "The Great Dump"}, {"detalj": {"antal": 2, "exempel": [{"id": "faktureringsavtal-qip", "titel": "Avtal: Faktureringsupplägg QIP Systems AB"}, {"id": "konsultavtal-adbo-sd", "titel": "Avtal: Konsultuppdrag ADBO AB (Sverigedemokraterna)"}]}, "kind": "ooda_drift", "lane": "arbete", "niva": 1, "ref": "kontrakt_utan_projekt", "titel": "2 x kontrakt_utan_projekt"}], "interrupt": {"detalj": {"arbetsdagar_utan_rorelse": 110, "position": 1}, "kind": "topp_stillastaende", "lane": "arbete", "niva": 3, "ref": "2026-05-22-merlinstruction-delaware-deklaration", "titel": "Deklaration Merlinstruction Inc (Delaware)"}, "wakeAgent": true}
+  => WAKE  interrupt: topp_stillastaende [arbete] 2026-05-22-merlinstruction-delaware-deklaration  (niva 3)
+           batch:     topp_stillastaende [liv] 2026-04-04-the-great-dump  (niva 3)
+           batch:     ooda_drift [arbete] kontrakt_utan_projekt  (niva 1)
+-- 1b. Thursday 11:30, nothing new  (--now 2026-12-10T11:30:00+01:00)
+  {"wakeAgent": false}
+  => silent tick
+-- 1c. Saturday 11:00, quiet hours  (--now 2026-12-12T11:00:00+01:00)
+  {"wakeAgent": false}
+  => silent tick
+  copy unchanged by the sensor: yes
+  state file keys: ['batched', 'last_round', 'signals', 'states', 'version'] | signals: 3 | states: 197 | batched: 2
+## 2. the copy migrated by the E9a binary (K=/home/pierre-emil/src/koherent/.worktrees/t_16190bf9/target/release/koherent)
+  top case: 2026-05-22-merlinstruction-delaware-deklaration | B=2026-06-11-sd-kampanjtidning waits on C=2026-07-01-merlinstruction-inc-bokforing | E=2026-10-06-publierai-id-n2-relationen-hem not-before 2026-12-11 | D=2026-10-05-publierai-aterflodet-bygg waits on anna-berg since 2026-11-20
+-- 2a. Thursday 15:30, first round on the migrated copy  (--now 2026-12-10T15:30:00+01:00)
+  {"batch": [{"detalj": {"arbetsdagar_utan_rorelse": 113, "position": 1}, "kind": "topp_stillastaende", "lane": "liv", "niva": 3, "ref": "2026-04-04-the-great-dump", "titel": "The Great Dump"}, {"detalj": {"antal": 2, "exempel": [{"id": "faktureringsavtal-qip", "titel": "Avtal: Faktureringsupplägg QIP Systems AB"}, {"id": "konsultavtal-adbo-sd", "titel": "Avtal: Konsultuppdrag ADBO AB (Sverigedemokraterna)"}]}, "kind": "ooda_drift", "lane": "arbete", "niva": 1, "ref": "kontrakt_utan_projekt", "titel": "2 x kontrakt_utan_projekt"}], "interrupt": {"detalj": {"arbetsdagar": 14, "person": "anna-berg"}, "kind": "vantar_pa_person", "lane": "arbete", "niva": 2, "ref": "2026-10-05-publierai-aterflodet-bygg", "titel": "Återflödet: kommentar → prövning → uppdatering"}, "wakeAgent": true}
+  => WAKE  interrupt: vantar_pa_person [arbete] 2026-10-05-publierai-aterflodet-bygg  (niva 2)
+           batch:     topp_stillastaende [liv] 2026-04-04-the-great-dump  (niva 3)
+           batch:     ooda_drift [arbete] kontrakt_utan_projekt  (niva 1)
+-- 2b. Thursday 16:00, nothing new  (--now 2026-12-10T16:00:00+01:00)
+  {"wakeAgent": false}
+  => silent tick
+-- 2c. Thursday 16:30, after C was closed  (--now 2026-12-10T16:30:00+01:00)
+  {"batch": [], "interrupt": {"detalj": {"fran": "beroende", "position": 2}, "kind": "nyss_redo", "lane": "arbete", "niva": 1, "ref": "2026-06-11-sd-kampanjtidning", "titel": "SD Kampanjtidning — Research & Redaktion"}, "wakeAgent": true}
+  => WAKE  interrupt: nyss_redo [arbete] 2026-06-11-sd-kampanjtidning  (niva 1)
+-- 2d. Thursday 17:00, edge-triggered: silent again  (--now 2026-12-10T17:00:00+01:00)
+  {"wakeAgent": false}
+  => silent tick
+-- 2e. Friday 09:00, E woke at midnight (not_before 2026-12-11)  (--now 2026-12-11T09:00:00+01:00)
+  {"batch": [{"detalj": {"assignee": "builder", "status": "running", "tenant": "koherent", "timmar_utan_heartbeat": 17}, "kind": "kanban_fast", "lane": null, "niva": 2, "ref": "t_6f5ef916", "titel": "E9b Puls v2: sensor utan tokens med initiativ utan tjat"}], "interrupt": {"detalj": {"fran": "schemalagt", "position": 3}, "kind": "nyss_redo", "lane": "arbete", "niva": 1, "ref": "2026-10-06-publierai-id-n2-relationen-hem", "titel": "N2: relationen flyttar hem till kundens installation"}, "wakeAgent": true}
+  => WAKE  interrupt: nyss_redo [arbete] 2026-10-06-publierai-id-n2-relationen-hem  (niva 1)
+           batch:     kanban_fast [None] t_6f5ef916  (niva 2)
+## 3. briefs on the migrated copy
+-- morgon, Friday 07:30
+  toppen   : {'arbete': '2026-05-22-merlinstruction-delaware-deklaration', 'liv': '2026-04-04-the-great-dump'}
+  kon      : {"arbete": {"beroende": 1, "redo": 165, "schemalagt": 0}, "liv": {"beroende": 0, "redo": 30, "schemalagt": 0}}
+  vaknat   : [('2026-10-06-publierai-id-n2-relationen-hem', ['not_before'])]
+  vantar PE: {'gates': [], 'kort': []}
+  batchat  : [('topp_stillastaende', '2026-04-04-the-great-dump'), ('ooda_drift', 'kontrakt_utan_projekt'), ('kanban_fast', 't_6f5ef916')]
+-- kvall, Thursday 18:30
+  klart idag arenden: 7 | kort: 6
+  flyttat idag      : [('case.ranked', '2026-05-22-merlinstruction-delaware-deklaration'), ('case.dependency_added', '2026-06-11-sd-kampanjtidning'), ('case.scheduled', '2026-10-06-publierai-id-n2-relationen-hem'), ('case.dependency_added', '2026-10-05-publierai-aterflodet-bygg')]
+## live database untouched: cases.rank columns in live=0, real puls-state.json exists=no
+```
