@@ -18,7 +18,7 @@ updated: 2026-01-01
 - [[planning/cases/2026-04-02-offert-testbolag]]
 
 ## Interactions
-- 2026-11-30: möte
+- 2026-09-01: möte
 - 2027-01-10: planerat möte
 
 ## Notes

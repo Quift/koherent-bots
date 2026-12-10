@@ -54,7 +54,7 @@ for d in tests/*/; do
 done
 
 if [ ! -s "$results" ]; then
-  overall=vazio
+  overall=empty
 fi
 
 python3 - "$sha" "$overall" "$results" "$outdir/$sha.json" <<'PY'

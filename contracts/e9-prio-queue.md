@@ -118,7 +118,7 @@ hermes -p projektledare cron pause <job-id>   # eller: cron remove <job-id>
 python3 -m unittest discover -s tests/relationsradar -v
 ```
 
-26 tester mot fixturerna i `tests/relationsradar/fixtures/people/` med fast "idag" (2026-12-10): standardkadens, frontmatterkadens, `next-touch` före kadens, `updated`-fallback, sammansatta relationer, fetstilade datum, framtida datum, uteslutna personer och statusar, ogiltiga värden, namnmatchning utan diakritiska tecken mot waiting-ärenden, länkar till waiting-ärenden, rubrikblock som inte räknas, `{"wakeAgent": false}`, 7-dagarsloggen (dag 6 tyst, dag 7 tillbaka), taket, trasig logg, determinism, och att personfiler, fixturer och databasen är orörda (sha256 + mtime).
+28 tester mot fixturerna i `tests/relationsradar/fixtures/people/` med fast "idag" (2026-12-10): standardkadens, frontmatterkadens, `next-touch` före kadens, `updated`-fallback, sammansatta relationer, fetstilade datum, framtida datum (ignoreras, senaste faktiska kontakt gäller), kortaste kadensen vid flera relationer, ordgräns i namnmatchningen (varken före eller efter namnet), uteslutna personer och statusar, ogiltiga värden, namnmatchning utan diakritiska tecken mot waiting-ärenden, länkar till waiting-ärenden, rubrikblock som inte räknas, `{"wakeAgent": false}`, 7-dagarsloggen (dag 6 tyst, dag 7 tillbaka), taket, trasig logg, determinism, och att personfiler, fixturer och databasen är orörda (sha256 + mtime).
 
 ### Bilaga A — Prov mot de riktiga personfilerna (2026-12-10)
 

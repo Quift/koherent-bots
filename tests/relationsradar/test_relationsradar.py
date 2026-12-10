@@ -94,7 +94,14 @@ class OverdueTests(RadarCase):
     def test_bold_date_lines_and_future_dates(self):
         self.assertEqual(self.by["bold-dates"]["senaste_kontakt"], "2026-09-15")
         self.assertEqual(self.by["bold-dates"]["kalla"], "interactions")
-        self.assertNotIn("future-interaction", self.by)  # 2027-datumet ignoreras, 2026-11-30 gäller
+        # 2027-01-10 ligger i framtiden och ska ignoreras; 2026-09-01 är senaste faktiska kontakt
+        r = self.by["future-interaction"]
+        self.assertEqual((r["senaste_kontakt"], r["kalla"]), ("2026-09-01", "interactions"))
+
+    def test_shortest_cadence_wins_for_multiple_relations(self):
+        r = self.by["multi-relation"]  # "client, colleague" = 21 d respektive 45 d
+        self.assertEqual(r["senaste_kontakt"], "2026-11-10")
+        self.assertEqual((r["kadens_dagar"], r["forfallen_dagar"]), (21, 9))
 
     def test_compound_relation_uses_known_part(self):
         r = self.by["compound"]
@@ -117,7 +124,7 @@ class OverdueTests(RadarCase):
     def test_sorted_by_days_over_cadence_then_slug(self):
         keys = [(-r["forfallen_dagar"], r["slug"]) for r in self.res["forfallna"]]
         self.assertEqual(keys, sorted(keys))
-        self.assertEqual(self.res["forfallna"][0]["slug"], "client-overdue")
+        self.assertEqual(self.res["forfallna"][0]["slug"], "future-interaction")  # 100 - 21 = 79 dagar över
 
 
 class OpenThreadTests(RadarCase):
@@ -130,6 +137,13 @@ class OpenThreadTests(RadarCase):
         sig = self.by["waiting-person"]["signaler"]
         self.assertEqual(sig[0]["typ"], "waiting_arende")
         self.assertEqual(sig[0]["arende"], "2026-11-01-testoffert")
+
+    def test_name_match_respects_word_boundaries(self):
+        # status_detail säger "väntar på svar från Anna Alund". Båda namnen nedan är delsträngar av det,
+        # men bara hela ord ska matcha.
+        self.assertIn("waiting-person", self.by)  # kontroll: Anna Alund matchar fortfarande
+        self.assertNotIn("name-prefix-of-waiting", self.by)  # "Anna Al" + "und": ordet fortsätter efter namnet
+        self.assertNotIn("name-suffix-of-waiting", self.by)  # "a" + "nna Alund": ordet börjar före namnet
 
     def test_non_waiting_case_does_not_match(self):
         self.assertNotIn("client-overdue", self.by)
