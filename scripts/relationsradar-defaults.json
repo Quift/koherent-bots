@@ -1,0 +1,18 @@
+{
+  "_kommentar": "Standardkadens per relationstyp (E9c). Frontmatterns cadence: gar fore dessa. Nycklar i relations jamfors utan hansyn till versaler. Sammansatta relationer ('Samarbetspartner, van') far den kortaste kadensen av de kanda delarna.",
+  "relations": {
+    "client": "21d",
+    "family": "21d",
+    "friend": "30d",
+    "professional": "30d",
+    "samarbetspartner": "30d",
+    "vän": "30d",
+    "colleague": "45d",
+    "contact": "60d",
+    "vendor": "90d"
+  },
+  "excluded_relations": ["adversary", "pet"],
+  "skip_status": ["inactive", "archived", "deceased"],
+  "suppress_days": 7,
+  "open_thread_keywords": ["faktur", "offert"]
+}
