@@ -108,9 +108,9 @@ impl FromStr for Priority {
             "high" => Ok(Self::High),
             "medium" => Ok(Self::Medium),
             "low" => Ok(Self::Low),
-            other => anyhow::bail!(
-                "invalid priority '{other}' (expected critical|high|medium|low)"
-            ),
+            other => {
+                anyhow::bail!("invalid priority '{other}' (expected critical|high|medium|low)")
+            }
         }
     }
 }
@@ -503,6 +503,9 @@ pub struct SummaryPayload {
     pub unread_notifications_count: usize,
     #[serde(default)]
     pub hermes_cards: Vec<HermesCardSummary>,
+    /// Synced external meetings (e.g. Google Calendar) overlapping today + tomorrow (local time).
+    #[serde(default)]
+    pub upcoming_meetings: Vec<crate::db::CalendarEvent>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

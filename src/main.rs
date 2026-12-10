@@ -4,7 +4,9 @@ use koherent::db::Database;
 use koherent::hermes1::default_hermes_kanban_db;
 use koherent::mcp::run_mcp_stdio;
 use koherent::migrate::default_archive_dir;
-use koherent::models::{AgentState, CaseFilter, NewCase, NewNotification, Priority, Status, Visibility};
+use koherent::models::{
+    AgentState, CaseFilter, NewCase, NewNotification, Priority, Status, Visibility,
+};
 use koherent::ooda::NewDocument;
 use koherent::server::{AppState, build_router};
 use koherent::storage::DEFAULT_HEAVY_THRESHOLD_BYTES;
@@ -220,6 +222,12 @@ enum Commands {
         archive_dir: PathBuf,
     },
 
+    /// Two-way Google Calendar sync (pulls meetings into koherent.db/ICS and pushes tasks to "Koherent" sub-calendar)
+    Gcal {
+        #[command(subcommand)]
+        action: GcalCommands,
+    },
+
     /// Run the JSON-RPC 2.0 Model Context Protocol (MCP) server over stdin/stdout
     Mcp,
 
@@ -304,6 +312,27 @@ enum NotificationCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum GcalCommands {
+    /// Sync Google Calendar <-> koherent.db and refresh calendar-<actor>.ics for the Omarchy bar
+    Sync {
+        /// Path to Google OAuth credentials JSON (defaults to ~/.google_workspace_mcp/credentials/pierre-emil@koherent.se.json)
+        #[arg(long, env = "KOHERENT_GCAL_CREDENTIALS", default_value_os_t = koherent::gcal::default_credentials_path())]
+        credentials: PathBuf,
+        /// Preview sync without modifying koherent.db or Google Calendar
+        #[arg(long)]
+        dry_run: bool,
+        /// Only pull Google Calendar events into koherent.db (skip pushing Koherent tasks to Google)
+        #[arg(long)]
+        no_push: bool,
+    },
+    /// List upcoming synced Google Calendar events from local koherent.db
+    List {
+        #[arg(long, default_value_t = 14)]
+        days: i64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum HermesCommands {
     /// Run full two-way reconciliation between koherent.db and Hermes 1.0 ~/.hermes/kanban.db
     Sync {
@@ -351,7 +380,11 @@ enum OrgCommands {
         status: String,
         #[arg(long)]
         offload: bool,
-        #[arg(long, env = "KOHERENT_NAS_COLD_DIR", default_value = "/mnt/zyxel-nas/koherent-cold")]
+        #[arg(
+            long,
+            env = "KOHERENT_NAS_COLD_DIR",
+            default_value = "/mnt/zyxel-nas/koherent-cold"
+        )]
         nas_cold_dir: PathBuf,
     },
 }
@@ -361,7 +394,11 @@ enum StorageCommands {
     /// Offload heavy files (>=10 MiB, preserving .md/text) for a project to the Zyxel NAS cold folder
     Offload {
         project_id: String,
-        #[arg(long, env = "KOHERENT_NAS_COLD_DIR", default_value = "/mnt/zyxel-nas/koherent-cold")]
+        #[arg(
+            long,
+            env = "KOHERENT_NAS_COLD_DIR",
+            default_value = "/mnt/zyxel-nas/koherent-cold"
+        )]
         nas_cold_dir: PathBuf,
         #[arg(long, default_value_t = DEFAULT_HEAVY_THRESHOLD_BYTES)]
         threshold_bytes: u64,
@@ -369,12 +406,14 @@ enum StorageCommands {
         dry_run: bool,
     },
     /// Re-hydrate cold NAS media files for a project back onto local storage with BLAKE3 verification
-    Hydrate {
-        project_id: String,
-    },
+    Hydrate { project_id: String },
     /// Sweep closed/parked projects older than grace_days (default 7d) to the Zyxel NAS
     Sweep {
-        #[arg(long, env = "KOHERENT_NAS_COLD_DIR", default_value = "/mnt/zyxel-nas/koherent-cold")]
+        #[arg(
+            long,
+            env = "KOHERENT_NAS_COLD_DIR",
+            default_value = "/mnt/zyxel-nas/koherent-cold"
+        )]
         nas_cold_dir: PathBuf,
         #[arg(long, default_value_t = 7)]
         grace_days: i64,
@@ -385,7 +424,11 @@ enum StorageCommands {
     },
     /// Run online SQLite VACUUM INTO snapshot + incremental backup to the Zyxel NAS
     Backup {
-        #[arg(long, env = "KOHERENT_NAS_BACKUP_DIR", default_value = "/mnt/zyxel-nas/koherent-backups")]
+        #[arg(
+            long,
+            env = "KOHERENT_NAS_BACKUP_DIR",
+            default_value = "/mnt/zyxel-nas/koherent-backups"
+        )]
         nas_backup_dir: PathBuf,
         #[arg(long)]
         watch: Vec<PathBuf>,
@@ -418,7 +461,10 @@ async fn main() -> Result<()> {
                 serde_json::json!({ "ok": true, "listening": bind, "db": cli.db })
             );
         } else {
-            println!("koherentd listening on http://{bind} (db: {})", cli.db.display());
+            println!(
+                "koherentd listening on http://{bind} (db: {})",
+                cli.db.display()
+            );
         }
         axum::serve(listener, app).await?;
         return Ok(());
@@ -461,6 +507,36 @@ async fn main() -> Result<()> {
                         g.id,
                         g.gate_prompt.as_deref().unwrap_or(&g.status_detail)
                     );
+                }
+                if !s.upcoming_meetings.is_empty() {
+                    println!("Meetings (today + tomorrow):");
+                    for ev in &s.upcoming_meetings {
+                        let when = if ev.all_day {
+                            format!("{} (all day)", ev.start_at)
+                        } else {
+                            let fmt = |raw: &str| {
+                                koherent::db::parse_calendar_instant(raw)
+                                    .map(|d| {
+                                        d.with_timezone(&chrono::Local)
+                                            .format("%a %d %b %H:%M")
+                                            .to_string()
+                                    })
+                                    .unwrap_or_else(|| raw.to_string())
+                            };
+                            let end = koherent::db::parse_calendar_instant(&ev.end_at)
+                                .map(|d| {
+                                    d.with_timezone(&chrono::Local).format("%H:%M").to_string()
+                                })
+                                .unwrap_or_default();
+                            format!("{}–{}", fmt(&ev.start_at), end)
+                        };
+                        let loc = if ev.location.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" @ {}", ev.location.trim())
+                        };
+                        println!("  • {when}  {}{loc}", ev.title);
+                    }
                 }
             }
         }
@@ -1097,6 +1173,52 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Gcal { action } => match action {
+            GcalCommands::Sync {
+                credentials,
+                dry_run,
+                no_push,
+            } => {
+                let rep =
+                    koherent::gcal::run_gcal_sync(&db, &actor, &credentials, dry_run, no_push)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    let mode = if rep.dry_run { "DRY-RUN" } else { "SYNCED" };
+                    println!(
+                        "[{mode}] Google Calendar ({}) <-> koherent.db ({}): pulled={} (pruned={}), pushed: +{} created, ~{} updated, ={} unchanged, -{} deleted",
+                        rep.account,
+                        rep.actor_id,
+                        rep.pulled_upserted,
+                        rep.pulled_pruned,
+                        rep.pushed_created,
+                        rep.pushed_updated,
+                        rep.pushed_unchanged,
+                        rep.pushed_deleted
+                    );
+                }
+            }
+            GcalCommands::List { days } => {
+                let now = chrono::Local::now().fixed_offset();
+                let from = now - chrono::Duration::hours(2);
+                let to = now + chrono::Duration::days(days.max(1));
+                let events = db.list_calendar_events_between(&actor.id, from, to)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&events)?);
+                } else if events.is_empty() {
+                    println!("No synced Google Calendar events in the next {days} days.");
+                } else {
+                    for ev in &events {
+                        let loc = if ev.location.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" @ {}", ev.location)
+                        };
+                        println!("  {} -> {}  {}{}", ev.start_at, ev.end_at, ev.title, loc);
+                    }
+                }
+            }
+        },
         Commands::Mcp | Commands::Serve { .. } => unreachable!(),
     }
 

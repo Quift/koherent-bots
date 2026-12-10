@@ -1,5 +1,6 @@
 pub mod caldav;
 pub mod db;
+pub mod gcal;
 pub mod hermes1;
 pub mod mcp;
 pub mod migrate;

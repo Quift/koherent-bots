@@ -59,7 +59,10 @@ pub fn build_icalendar_feed(db: &Database, viewer: &Actor) -> Result<String> {
         "PRODID:-//Koherent Life OS//work.koherent.se//EN".to_string(),
         "CALSCALE:GREGORIAN".to_string(),
         "METHOD:PUBLISH".to_string(),
-        format!("X-WR-CALNAME:Koherent ({})", escape_ics(&viewer.display_name)),
+        format!(
+            "X-WR-CALNAME:Koherent ({})",
+            escape_ics(&viewer.display_name)
+        ),
     ];
 
     for c in &cases {
@@ -115,11 +118,7 @@ pub fn build_icalendar_feed(db: &Database, viewer: &Actor) -> Result<String> {
             } else {
                 ""
             };
-            lines.push(format!(
-                "SUMMARY:{}{}",
-                prefix,
-                escape_ics(&c.title)
-            ));
+            lines.push(format!("SUMMARY:{}{}", prefix, escape_ics(&c.title)));
             lines.push(format!(
                 "DESCRIPTION:Assignee: @{}\\nStatus: {}",
                 escape_ics(&c.assignee_id),
@@ -162,14 +161,8 @@ pub fn build_icalendar_feed(db: &Database, viewer: &Actor) -> Result<String> {
             lines.push("BEGIN:VEVENT".to_string());
             lines.push(format!("UID:due-{}@work.koherent.se", c.id));
             lines.push(format!("DTSTAMP:{dtstamp}"));
-            lines.push(format!(
-                "DTSTART;VALUE=DATE:{}",
-                due_date.format("%Y%m%d")
-            ));
-            lines.push(format!(
-                "DTEND;VALUE=DATE:{}",
-                next_date.format("%Y%m%d")
-            ));
+            lines.push(format!("DTSTART;VALUE=DATE:{}", due_date.format("%Y%m%d")));
+            lines.push(format!("DTEND;VALUE=DATE:{}", next_date.format("%Y%m%d")));
             lines.push(format!("SUMMARY:[DUE] {}", escape_ics(&c.title)));
             lines.push("END:VEVENT".to_string());
         }
@@ -197,6 +190,45 @@ pub fn build_icalendar_feed(db: &Database, viewer: &Actor) -> Result<String> {
                 }
             }
             lines.push("END:VTODO".to_string());
+        }
+    }
+
+    // 5. External synced calendar events (e.g. Google Calendar meetings) -> VEVENT
+    if let Ok(ext_events) = db.list_calendar_events(&viewer.id) {
+        for ev in &ext_events {
+            // Skip events that mirror our own pushed Koherent cases (already emitted above)
+            if ev.koherent_case_id.is_some() {
+                continue;
+            }
+            if let Some((dtstart, is_date_only)) = format_ical_dt(&ev.start_at) {
+                lines.push("BEGIN:VEVENT".to_string());
+                lines.push(format!(
+                    "UID:{}-{}@work.koherent.se",
+                    ev.source,
+                    escape_ics(&ev.external_id)
+                ));
+                lines.push(format!("DTSTAMP:{dtstamp}"));
+                if ev.all_day || is_date_only {
+                    lines.push(format!("DTSTART;VALUE=DATE:{dtstart}"));
+                    if let Some((dtend, _)) = format_ical_dt(&ev.end_at) {
+                        lines.push(format!("DTEND;VALUE=DATE:{dtend}"));
+                    }
+                } else {
+                    lines.push(format!("DTSTART:{dtstart}"));
+                    let dtend = format_ical_dt(&ev.end_at)
+                        .map(|(s, _)| s)
+                        .unwrap_or_else(|| dtstart.clone());
+                    lines.push(format!("DTEND:{dtend}"));
+                }
+                lines.push(format!("SUMMARY:{}", escape_ics(&ev.title)));
+                if !ev.location.trim().is_empty() {
+                    lines.push(format!("LOCATION:{}", escape_ics(&ev.location)));
+                }
+                if !ev.description.trim().is_empty() {
+                    lines.push(format!("DESCRIPTION:{}", escape_ics(&ev.description)));
+                }
+                lines.push("END:VEVENT".to_string());
+            }
         }
     }
 

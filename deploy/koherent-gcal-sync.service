@@ -1,0 +1,10 @@
+[Unit]
+Description=Koherent two-way Google Calendar sync (meetings -> koherent.db/ICS, cases -> "Koherent" sub-calendar)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/koherent --actor pierre-emil gcal sync
+Nice=10
+# A failed run (e.g. offline laptop) is simply retried on the next timer tick.

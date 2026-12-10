@@ -10,7 +10,8 @@ Local-first human & agentic Life OS engine built in Rust + QML/Qt6 Quick for **O
 |---|---|---|
 | **Unified Engine (`koherent.db` = `HERMES_KANBAN_DB`)** | `src/` (`koherent`) | Single physical SQLite WAL database shared directly by Rust `koherent` (`orgs`, `pillars`, `goals`, `contracts`, `projects`, `cases`, `case_checklists`, `documents` `BLAKE3` OODA, `notifications`) and Hermes 1.0 Python (`tasks`, `task_links`, `task_runs`, `task_comments`, `task_events`, `task_attachments`, `kanban_notify_subs`) with additive `case_id` & `ooda_doc_id` columns, 120s `busy_timeout`, multi-tenant `orgs` NDA fencing, Zitadel OIDC + PKCE `S256`, MCP, CalDAV, and 3-tier NAS storage |
 | **Omarchy `"Tasks"` KeyboardPanel** | `omarchy-plugin/pierre-emil.koherent/` | Event-driven Quickshell `KeyboardPanel` (`FileView` zero-polling) with inline Quick-Add (`Enter` save, `Ctrl+Enter` dispatch to Hermes 1.0), 4 views (`Today`, `Cases`, `Hermes 1`, `Alerts`), inline reply to Hermes human waits, and `omarchy-notification-send` (`--sticky` & `--action` buttons) |
-| **Omarchy Bar Calendar (`Intemporel`)** | `~/.config/omarchy/plugins/intemporel/` + `~/.config/intemporel/calendars.jsonc` | Drop-in center clock & ICS calendar displaying Koherent scheduled blocks, `[DUE]` deadlines, `[DONE]` completions (`calendar-<actor>.ics`), and Google Calendar `.ics` meetings |
+| **Omarchy Bar Calendar (`Intemporel`)** | `~/.config/omarchy/plugins/intemporel/` + `~/.config/intemporel/calendars.jsonc` | Drop-in center clock & ICS calendar displaying Koherent scheduled blocks, `[DUE]` deadlines, `[DONE]` completions and synced Google Calendar meetings — all from one feed (`calendar-<actor>.ics`) |
+| **Google Calendar Two-Way Sync** | `src/gcal.rs` + `deploy/koherent-gcal-sync.{service,timer}` | Every 5 min (systemd user timer): pulls primary-calendar meetings (−14d…+90d, paginated) into `calendar_events` → ICS feed, `koherent summary` (`upcoming_meetings`) and concierge's morning brief; pushes scheduled/due cases into a dedicated `Koherent` Google sub-calendar tracked by `gcal_push_map` (BLAKE3 content hash → no duplicates, never touches meetings). Reuses google-koherent's OAuth file (`~/.google_workspace_mcp/credentials/<account>.json`, rewritten 0600) |
 | **Hermes 1.0 Native Plugin (Manifest v2)** | `hermes-plugin/` (`~/.hermes/plugins/koherent/`) | Native Hermes 1.0 ("Olympus") plugin providing `koherent_notify` and `koherent_sync` tools plus `on_kanban_dispatch_tick` and `on_kanban_worker_exited` hooks |
 | **Native Omarchy Desktop App** | `desktop-app/` (`koherent-app`) | Keyboard-first C++/Qt6 Quick window (`Super + Space`), live Omarchy `colors.toml` theme & Hyprland corner rounding, `en`/`da`/`sv`/`fr` translations |
 | **`work.koherent.se` Webapp & PWA** | `src/webapp.rs` | Responsive desktop/TV/mobile Webapp & installable GrapheneOS Pixel 11 PWA with Zitadel OIDC (Passkeys) + SSE real-time updates |
@@ -53,6 +54,14 @@ koherent hermes sync
 koherent hermes dispatch <case_id> --profile builder
 koherent hermes reply <case_or_hermes_id> --message "Use the 2015 edition"
 koherent hermes on-exit
+
+# Two-way Google Calendar sync (runs every 5 min via koherent-gcal-sync.timer)
+koherent gcal sync --dry-run      # preview counts, writes nothing
+koherent gcal sync                # pull meetings -> koherent.db/ICS, push cases -> "Koherent" sub-calendar
+koherent gcal sync --no-push      # pull only
+koherent gcal list --days 7       # upcoming synced meetings
+install -Dm644 deploy/koherent-gcal-sync.{service,timer} -t ~/.config/systemd/user/ \
+  && systemctl --user daemon-reload && systemctl --user enable --now koherent-gcal-sync.timer
 
 # Multi-tenant organizations (`personal/` + `professional/`) & Strategic Cadence onboarding
 koherent org list

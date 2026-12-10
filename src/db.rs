@@ -505,12 +505,43 @@ impl Database {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS calendar_events (
+                id TEXT PRIMARY KEY,
+                actor_id TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'gcal',
+                account TEXT NOT NULL,
+                calendar_id TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                koherent_case_id TEXT,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                location TEXT NOT NULL DEFAULT '',
+                start_at TEXT NOT NULL,
+                end_at TEXT NOT NULL,
+                all_day INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'confirmed',
+                html_link TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE(source, account, calendar_id, external_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS gcal_push_map (
+                case_id TEXT NOT NULL,
+                account TEXT NOT NULL,
+                calendar_id TEXT NOT NULL,
+                google_event_id TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (case_id, account)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status);
             CREATE INDEX IF NOT EXISTS idx_cases_assignee ON cases(assignee_id);
             CREATE INDEX IF NOT EXISTS idx_cases_project ON cases(project_id);
             CREATE INDEX IF NOT EXISTS idx_checklists_case ON case_checklists(case_id);
             CREATE INDEX IF NOT EXISTS idx_checklists_ooda_doc ON case_checklists(ooda_doc_id);
             CREATE INDEX IF NOT EXISTS idx_notifs_recipient ON notifications(recipient_id, read_at);
+            CREATE INDEX IF NOT EXISTS idx_calendar_events_actor_start ON calendar_events(actor_id, start_at);
 
             -- Hermes 1.0 canonical indexes + Koherent linking indexes
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
@@ -533,21 +564,53 @@ impl Database {
 
         // Idempotent additive migrations for pre-E8 databases (both Koherent & Hermes initialized):
         self.ensure_column("cases", "hermes_task_id", "hermes_task_id TEXT")?;
-        self.ensure_column("cases", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
-        self.ensure_column("projects", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column(
+            "cases",
+            "org_id",
+            "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL",
+        )?;
+        self.ensure_column(
+            "projects",
+            "org_id",
+            "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL",
+        )?;
         self.ensure_column("projects", "vault_dir", "vault_dir TEXT")?;
         self.ensure_column("projects", "repo_dir", "repo_dir TEXT")?;
-        self.ensure_column("pillars", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column(
+            "pillars",
+            "org_id",
+            "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL",
+        )?;
         self.ensure_column("pillars", "stability_score", "stability_score INTEGER")?;
         self.ensure_column("pillars", "last_reviewed_at", "last_reviewed_at TEXT")?;
         self.ensure_column("pillars", "next_review_at", "next_review_at TEXT")?;
         self.ensure_column("pillars", "wiki_path", "wiki_path TEXT")?;
-        self.ensure_column("goals", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
-        self.ensure_column("contracts", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
-        self.ensure_column("documents", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column(
+            "goals",
+            "org_id",
+            "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL",
+        )?;
+        self.ensure_column(
+            "contracts",
+            "org_id",
+            "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL",
+        )?;
+        self.ensure_column(
+            "documents",
+            "org_id",
+            "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL",
+        )?;
         self.ensure_column("tasks", "completion_contract", "completion_contract TEXT")?;
-        self.ensure_column("tasks", "case_id", "case_id TEXT REFERENCES cases(id) ON DELETE SET NULL")?;
-        self.ensure_column("tasks", "ooda_doc_id", "ooda_doc_id TEXT REFERENCES documents(id) ON DELETE SET NULL")?;
+        self.ensure_column(
+            "tasks",
+            "case_id",
+            "case_id TEXT REFERENCES cases(id) ON DELETE SET NULL",
+        )?;
+        self.ensure_column(
+            "tasks",
+            "ooda_doc_id",
+            "ooda_doc_id TEXT REFERENCES documents(id) ON DELETE SET NULL",
+        )?;
 
         self.seed_default_actors()?;
         self.seed_default_orgs()?;
@@ -586,8 +649,18 @@ impl Database {
         let seeds: [(&str, &str, &str, &str); 5] = [
             ("pierre-emil", "personal", "individual", "[\"pierre-emil\"]"),
             ("solveig", "personal", "individual", "[\"solveig\"]"),
-            ("famille", "personal", "household", "[\"pierre-emil\",\"solveig\"]"),
-            ("merlinstruction", "professional", "internal", "[\"pierre-emil\",\"solveig\"]"),
+            (
+                "famille",
+                "personal",
+                "household",
+                "[\"pierre-emil\",\"solveig\"]",
+            ),
+            (
+                "merlinstruction",
+                "professional",
+                "internal",
+                "[\"pierre-emil\",\"solveig\"]",
+            ),
             ("koherent", "professional", "internal", "[\"pierre-emil\"]"),
         ];
         for (id, bucket, kind, members_json) in seeds {
@@ -850,11 +923,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn upsert_pillar(
-        &self,
-        p: &Pillar,
-        body_md: &str,
-    ) -> Result<()> {
+    pub fn upsert_pillar(&self, p: &Pillar, body_md: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO pillars (id, code, title, domain, owner_id, visibility, body_md, vault_path, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -1041,7 +1110,11 @@ impl Database {
         Ok(out)
     }
 
-    pub(crate) fn existing_id(&self, table: &str, candidate: Option<&str>) -> Result<Option<String>> {
+    pub(crate) fn existing_id(
+        &self,
+        table: &str,
+        candidate: Option<&str>,
+    ) -> Result<Option<String>> {
         let Some(id) = candidate else {
             return Ok(None);
         };
@@ -1064,7 +1137,11 @@ impl Database {
         let pillar_id = self.existing_id("pillars", input.pillar_id.as_deref())?;
         let inherited_org: Option<String> = if let Some(ref pid) = project_id {
             self.conn
-                .query_row("SELECT org_id FROM projects WHERE id = ?1", params![pid], |r| r.get(0))
+                .query_row(
+                    "SELECT org_id FROM projects WHERE id = ?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
                 .optional()?
                 .flatten()
         } else {
@@ -1245,7 +1322,9 @@ impl Database {
             Some(&c.assignee_id),
             c.org_id.as_deref(),
         ) {
-            bail!(DbError::Forbidden(format!("case '{id}' is private or outside viewer orgs")));
+            bail!(DbError::Forbidden(format!(
+                "case '{id}' is private or outside viewer orgs"
+            )));
         }
         Ok(c)
     }
@@ -1303,7 +1382,9 @@ impl Database {
     pub fn set_now_case(&self, actor: &Actor, case_id: &str) -> Result<(Case, EventRecord)> {
         let existing = self.get_case(actor, case_id)?;
         if existing.status == Status::Closed {
-            bail!(DbError::Conflict(format!("cannot focus closed case '{case_id}'")));
+            bail!(DbError::Conflict(format!(
+                "cannot focus closed case '{case_id}'"
+            )));
         }
         let ts = now_iso();
         self.conn.execute(
@@ -1334,7 +1415,9 @@ impl Database {
     ) -> Result<(Case, EventRecord)> {
         let current = self.get_case(actor, case_id)?;
         if current.status == Status::Closed {
-            bail!(DbError::Conflict(format!("case '{case_id}' is already closed")));
+            bail!(DbError::Conflict(format!(
+                "case '{case_id}' is already closed"
+            )));
         }
         if let Some(ref holder) = current.lock_session
             && holder != session_id
@@ -1452,7 +1535,13 @@ impl Database {
                  assignee_id = ?3,
                  updated_at = ?4
              WHERE id = ?5",
-            params![detail, next_agent_state.as_str(), next_assignee, ts, case_id],
+            params![
+                detail,
+                next_agent_state.as_str(),
+                next_assignee,
+                ts,
+                case_id
+            ],
         )?;
         let updated = self.get_case_unchecked(case_id)?;
         let ev = self.record_event(
@@ -1752,8 +1841,17 @@ impl Database {
         let unread_notifications = self.list_unread_notifications(viewer).unwrap_or_default();
         let unread_notifications_count = unread_notifications.len();
         let hermes_cards = self.read_hermes1_cards_for_viewer(viewer);
+        let (meet_from, meet_to) = local_day_window(chrono::Local::now(), 2);
+        let upcoming_meetings = self
+            .list_calendar_events_between(&viewer.id, meet_from, meet_to)
+            .unwrap_or_default()
+            .into_iter()
+            // Mirrors of our own pushed cases are already represented as cases.
+            .filter(|ev| ev.koherent_case_id.is_none())
+            .collect();
 
         Ok(SummaryPayload {
+            upcoming_meetings,
             actor_id: viewer.id.clone(),
             now_case,
             now_case_tasks,
@@ -1774,4 +1872,262 @@ impl Database {
             hermes_cards,
         })
     }
+
+    pub fn upsert_calendar_event(&self, ev: &CalendarEvent) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO calendar_events (
+                id, actor_id, source, account, calendar_id, external_id, koherent_case_id,
+                title, description, location, start_at, end_at, all_day, status, html_link, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(source, account, calendar_id, external_id) DO UPDATE SET
+                actor_id = excluded.actor_id,
+                koherent_case_id = excluded.koherent_case_id,
+                title = excluded.title,
+                description = excluded.description,
+                location = excluded.location,
+                start_at = excluded.start_at,
+                end_at = excluded.end_at,
+                all_day = excluded.all_day,
+                status = excluded.status,
+                html_link = excluded.html_link,
+                updated_at = excluded.updated_at",
+            params![
+                ev.id,
+                ev.actor_id,
+                ev.source,
+                ev.account,
+                ev.calendar_id,
+                ev.external_id,
+                ev.koherent_case_id,
+                ev.title,
+                ev.description,
+                ev.location,
+                ev.start_at,
+                ev.end_at,
+                if ev.all_day { 1 } else { 0 },
+                ev.status,
+                ev.html_link,
+                ev.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_calendar_events_in_window(
+        &self,
+        actor_id: &str,
+        account: &str,
+        calendar_id: &str,
+        window_start: &str,
+        window_end: &str,
+        keep_external_ids: &[String],
+    ) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, external_id FROM calendar_events
+             WHERE actor_id = ?1 AND source = 'gcal' AND account = ?2 AND calendar_id = ?3
+               AND start_at >= ?4 AND start_at <= ?5",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(
+                params![actor_id, account, calendar_id, window_start, window_end],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut deleted = 0usize;
+        for (id, ext_id) in rows {
+            if !keep_external_ids.iter().any(|k| k == &ext_id) {
+                self.conn
+                    .execute("DELETE FROM calendar_events WHERE id = ?1", params![id])?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    pub fn list_calendar_events(&self, actor_id: &str) -> Result<Vec<CalendarEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, actor_id, source, account, calendar_id, external_id, koherent_case_id,
+                    title, description, location, start_at, end_at, all_day, status, html_link, updated_at
+             FROM calendar_events
+             WHERE actor_id = ?1 AND status != 'cancelled'
+             ORDER BY start_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![actor_id], |r| {
+                Ok(CalendarEvent {
+                    id: r.get(0)?,
+                    actor_id: r.get(1)?,
+                    source: r.get(2)?,
+                    account: r.get(3)?,
+                    calendar_id: r.get(4)?,
+                    external_id: r.get(5)?,
+                    koherent_case_id: r.get(6)?,
+                    title: r.get(7)?,
+                    description: r.get(8)?,
+                    location: r.get(9)?,
+                    start_at: r.get(10)?,
+                    end_at: r.get(11)?,
+                    all_day: r.get::<_, i64>(12)? != 0,
+                    status: r.get(13)?,
+                    html_link: r.get(14)?,
+                    updated_at: r.get(15)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_gcal_push_mappings(&self, account: &str) -> Result<Vec<GcalPushMapping>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT case_id, account, calendar_id, google_event_id, content_hash, updated_at
+             FROM gcal_push_map
+             WHERE account = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![account], |r| {
+                Ok(GcalPushMapping {
+                    case_id: r.get(0)?,
+                    account: r.get(1)?,
+                    calendar_id: r.get(2)?,
+                    google_event_id: r.get(3)?,
+                    content_hash: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_gcal_push_mapping(&self, m: &GcalPushMapping) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO gcal_push_map (case_id, account, calendar_id, google_event_id, content_hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(case_id, account) DO UPDATE SET
+                calendar_id = excluded.calendar_id,
+                google_event_id = excluded.google_event_id,
+                content_hash = excluded.content_hash,
+                updated_at = excluded.updated_at",
+            params![
+                m.case_id,
+                m.account,
+                m.calendar_id,
+                m.google_event_id,
+                m.content_hash,
+                m.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_gcal_push_mapping(&self, case_id: &str, account: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM gcal_push_map WHERE case_id = ?1 AND account = ?2",
+            params![case_id, account],
+        )?;
+        Ok(())
+    }
+}
+
+/// Parse a calendar timestamp: RFC 3339 instant, or a bare `YYYY-MM-DD` date
+/// (interpreted as local midnight, as Google all-day events are).
+pub fn parse_calendar_instant(raw: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    use chrono::TimeZone;
+    let s = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt);
+    }
+    let date = chrono::NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok()?;
+    chrono::Local
+        .from_local_datetime(&date.and_hms_opt(0, 0, 0)?)
+        .earliest()
+        .map(|d| d.fixed_offset())
+}
+
+/// `[local midnight of `now`'s day, + `days` days)` as absolute instants.
+pub fn local_day_window(
+    now: chrono::DateTime<chrono::Local>,
+    days: i64,
+) -> (
+    chrono::DateTime<chrono::FixedOffset>,
+    chrono::DateTime<chrono::FixedOffset>,
+) {
+    use chrono::TimeZone;
+    let start_date = now.date_naive();
+    let end_date = start_date + chrono::Duration::days(days.max(1));
+    let to_local = |d: chrono::NaiveDate| {
+        chrono::Local
+            .from_local_datetime(&d.and_hms_opt(0, 0, 0).expect("midnight is valid"))
+            .earliest()
+            .map(|x| x.fixed_offset())
+            .unwrap_or_else(|| now.fixed_offset())
+    };
+    (to_local(start_date), to_local(end_date))
+}
+
+impl CalendarEvent {
+    /// True when the event overlaps the half-open window `[from, to)`.
+    /// Compares parsed instants, never raw strings (Google mixes dates and offsets).
+    pub fn overlaps(
+        &self,
+        from: chrono::DateTime<chrono::FixedOffset>,
+        to: chrono::DateTime<chrono::FixedOffset>,
+    ) -> bool {
+        let Some(start) = parse_calendar_instant(&self.start_at) else {
+            return false;
+        };
+        let end = parse_calendar_instant(&self.end_at).unwrap_or(start);
+        if end <= start {
+            return start >= from && start < to;
+        }
+        start < to && end > from
+    }
+}
+
+impl Database {
+    /// Synced external events overlapping `[from, to)`, sorted by start instant.
+    pub fn list_calendar_events_between(
+        &self,
+        actor_id: &str,
+        from: chrono::DateTime<chrono::FixedOffset>,
+        to: chrono::DateTime<chrono::FixedOffset>,
+    ) -> Result<Vec<CalendarEvent>> {
+        let mut evs: Vec<CalendarEvent> = self
+            .list_calendar_events(actor_id)?
+            .into_iter()
+            .filter(|ev| ev.overlaps(from, to))
+            .collect();
+        evs.sort_by_key(|ev| parse_calendar_instant(&ev.start_at));
+        Ok(evs)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CalendarEvent {
+    pub id: String,
+    pub actor_id: String,
+    pub source: String,
+    pub account: String,
+    pub calendar_id: String,
+    pub external_id: String,
+    pub koherent_case_id: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub location: String,
+    pub start_at: String,
+    pub end_at: String,
+    pub all_day: bool,
+    pub status: String,
+    pub html_link: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GcalPushMapping {
+    pub case_id: String,
+    pub account: String,
+    pub calendar_id: String,
+    pub google_event_id: String,
+    pub content_hash: String,
+    pub updated_at: String,
 }
