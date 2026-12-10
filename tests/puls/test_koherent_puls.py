@@ -561,10 +561,13 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(second["interrupt"]["detalj"]["fraga"], "Andra frågan?")
         self.assertEqual(fx.run(t0 + timedelta(minutes=120))[0], SILENT)  # and that one does not nag either
 
-    def test_a_gate_opened_in_the_same_round_it_was_reported_is_not_new_next_round(self):
+    def test_a_gate_opened_in_the_same_second_as_the_round_is_not_new_next_round(self):
+        # production: now is whole seconds, last_reported is stored in seconds, gate stamps carry
+        # fractions. A gate opened 300 ms after the whole-second `now` must not be 'newer' than the
+        # round that reported it (kills: dropped microsecond truncation, `>=` in the edge compare).
         fx = Fx(self)
         fx.case("g", agent_state="blocked_on_human")
-        fx.event("case.gate_opened", "g", NOW - timedelta(seconds=1))
+        fx.event("case.gate_opened", "g", NOW + timedelta(microseconds=300000))
         self.assertEqual(fx.round()["interrupt"]["ref"], "g")
         self.assertEqual(fx.run(NOW + timedelta(minutes=30))[0], SILENT)
 
