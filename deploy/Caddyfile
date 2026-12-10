@@ -1,4 +1,4 @@
-# Caddy reverse proxy configuration for work.koherent.se (Bedroom Lenovo Server)
+# Caddy reverse proxy configuration for work.koherent.se (Living Room Lenovo Server)
 work.koherent.se {
     encode zstd gzip
 

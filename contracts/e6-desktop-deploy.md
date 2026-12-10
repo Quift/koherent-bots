@@ -1,4 +1,4 @@
-# Technical Specification: E6 Native Omarchy Desktop App & Bedroom Server Deploy
+# Technical Specification: E6 Native Omarchy Desktop App & Living Room Server Deploy
 
 - **Frame Contract:** `~/Documents/Pierre-Emil/planning/contracts/2026-12-09-koherent-bots-ramkontrakt.md`
 - **Etapp Case:** `~/Documents/Pierre-Emil/planning/cases/2026-12-09-koherent-bots-e6-native-omarchy-app-server-deploy.md`
@@ -29,13 +29,13 @@ Built strictly from Omarchy's official C++/Qt6 Quick scaffold (`omarchy-make-app
 
 ---
 
-## 2. Bedroom Lenovo Server Deployment Bundle (`deploy/`)
+## 2. Living Room Lenovo Server Deployment Bundle (`deploy/`)
 
 - `Caddyfile` — TLS reverse proxy for `work.koherent.se` → `127.0.0.1:8787` with `flush_interval -1` for zero-buffering SSE & CalDAV support.
 - `koherentd.service` — hardened `systemd` unit running `koherent serve`.
 - `koherent-ooda.{service,timer}` — runs `koherent ooda scan` and `koherent storage sweep` (respecting 7-day grace window).
 - `koherent-nas-backup.{service,timer}` — hourly `OnCalendar=hourly` online `SQLite VACUUM INTO` + `BLAKE3`/Restic incremental backup to the wired Zyxel NAS mount.
-- `install-bedroom-server.sh` — idempotent installer with `--check` / `--dry-run` mode.
+- `install-livingroom-server.sh` — idempotent installer with `--check` / `--dry-run` mode.
 
 ---
 

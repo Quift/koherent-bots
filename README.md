@@ -1,6 +1,6 @@
 # Koherent Bots (`work.koherent.se`)
 
-Local-first human & agentic Life OS engine built in Rust + QML/Qt6 Quick for **Omarchy** desktops (Pierre-Emil & Solveig), **Bedroom Lenovo Server + Zyxel NAS**, and **GrapheneOS Pixel 11** phones.
+Local-first human & agentic Life OS engine built in Rust + QML/Qt6 Quick for **Omarchy** desktops (Pierre-Emil & Solveig), **Living Room Lenovo Server + Zyxel NAS**, and **GrapheneOS Pixel 11** phones.
 
 ---
 
@@ -14,7 +14,7 @@ Local-first human & agentic Life OS engine built in Rust + QML/Qt6 Quick for **O
 | **Hermes 1.0 Native Plugin (Manifest v2)** | `hermes-plugin/` (`~/.hermes/plugins/koherent/`) | Native Hermes 1.0 ("Olympus") plugin providing `koherent_notify` and `koherent_sync` tools plus `on_kanban_dispatch_tick` and `on_kanban_worker_exited` hooks |
 | **Native Omarchy Desktop App** | `desktop-app/` (`koherent-app`) | Keyboard-first C++/Qt6 Quick window (`Super + Space`), live Omarchy `colors.toml` theme & Hyprland corner rounding, `en`/`da`/`sv`/`fr` translations |
 | **`work.koherent.se` Webapp & PWA** | `src/webapp.rs` | Responsive desktop/TV/mobile Webapp & installable GrapheneOS Pixel 11 PWA with Zitadel OIDC (Passkeys) + SSE real-time updates |
-| **Bedroom Server Deploy Bundle** | `deploy/` | `systemd` services & timers (`koherentd`, 30m OODA + 7d cold media sweep, hourly Zyxel NAS backup) + `Caddyfile` for `work.koherent.se` |
+| **Living Room Server Deploy Bundle** | `deploy/` | `systemd` services & timers (`koherentd`, 30m OODA + 7d cold media sweep, hourly Zyxel NAS backup) + `Caddyfile` for `work.koherent.se` |
 
 ---
 

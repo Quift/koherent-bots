@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Idempotent deployment installer for the Bedroom Lenovo Omarchy Server (work.koherent.se)
+# Idempotent deployment installer for the Living Room Lenovo Omarchy Server (work.koherent.se)
 # Usage:
-#   ./deploy/install-bedroom-server.sh --dry-run
-#   sudo ./deploy/install-bedroom-server.sh --apply
+#   ./deploy/install-livingroom-server.sh --dry-run
+#   sudo ./deploy/install-livingroom-server.sh --apply
 
 set -euo pipefail
 
@@ -10,7 +10,7 @@ MODE="${1:---dry-run}"
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_SRC="$REPO_DIR/target/release/koherent"
 
-echo "=== Koherent Bedroom Server Installer ($MODE) ==="
+echo "=== Koherent Living Room Server Installer ($MODE) ==="
 
 if [[ ! -x "$BIN_SRC" ]]; then
   echo "error: release binary not found at $BIN_SRC (run 'cargo build --release' first)" >&2
