@@ -392,7 +392,8 @@ impl Database {
         let mut sweep = SweepReport::default();
 
         for proj in projects {
-            if proj.status != Status::Closed && proj.status != Status::Parked {
+            let org_inactive = !self.is_org_active(proj.org_id.as_deref());
+            if proj.status != Status::Closed && proj.status != Status::Parked && !org_inactive {
                 continue;
             }
             if proj.products_dir.is_none() || proj.storage_tier == "cold_nas" {

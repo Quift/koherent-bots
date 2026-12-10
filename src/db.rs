@@ -97,14 +97,81 @@ impl Database {
         Ok(db)
     }
 
+    fn ensure_column(&self, table: &str, col_name: &str, col_ddl: &str) -> Result<()> {
+        let has_col: bool = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|c| c == col_name);
+        if !has_col {
+            self.conn
+                .execute(&format!("ALTER TABLE {table} ADD COLUMN {col_ddl}"), [])?;
+        }
+        Ok(())
+    }
+
+    fn migrate_legacy_checklists_if_needed(&self) -> Result<()> {
+        let cols: Vec<String> = self
+            .conn
+            .prepare("PRAGMA table_info(tasks)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        // Legacy E1–E7 Koherent checklist table had `sort_order` + `done` and lacked Hermes's `workspace_kind`.
+        if cols.iter().any(|c| c == "sort_order") && !cols.iter().any(|c| c == "workspace_kind") {
+            self.conn.execute_batch(
+                "
+                PRAGMA foreign_keys = OFF;
+                CREATE TABLE IF NOT EXISTS case_checklists (
+                    id TEXT PRIMARY KEY,
+                    case_id TEXT REFERENCES cases(id) ON DELETE CASCADE,
+                    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    done INTEGER NOT NULL DEFAULT 0,
+                    assignee_id TEXT NOT NULL REFERENCES actors(id),
+                    is_now INTEGER NOT NULL DEFAULT 0,
+                    planned_start TEXT,
+                    planned_end TEXT,
+                    due_at TEXT,
+                    completed_at TEXT,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    ooda_doc_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT OR IGNORE INTO case_checklists (
+                    id, case_id, project_id, title, done, assignee_id, is_now,
+                    planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
+                    created_at, updated_at
+                )
+                SELECT
+                    id, case_id, project_id, title, done, assignee_id, is_now,
+                    planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
+                    created_at, updated_at
+                FROM tasks;
+                DROP TABLE tasks;
+                PRAGMA foreign_keys = ON;
+                ",
+            )?;
+        }
+        Ok(())
+    }
+
     fn init(&self) -> Result<()> {
         self.conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
             PRAGMA synchronous = NORMAL;
-            PRAGMA busy_timeout = 5000;
-
+            PRAGMA busy_timeout = 120000;
+            PRAGMA wal_autocheckpoint = 100;
+            PRAGMA journal_size_limit = 8388608;
+            ",
+        )?;
+        self.migrate_legacy_checklists_if_needed()?;
+        self.conn.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS actors (
                 id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL CHECK(kind IN ('human', 'agent', 'system')),
@@ -122,6 +189,17 @@ impl Database {
                 revoked_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS orgs (
+                id TEXT PRIMARY KEY,
+                bucket TEXT NOT NULL CHECK(bucket IN ('personal', 'professional')),
+                kind TEXT NOT NULL CHECK(kind IN ('individual', 'household', 'internal', 'client')),
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive')),
+                members_json TEXT NOT NULL DEFAULT '[\"pierre-emil\"]',
+                parent_org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL,
+                root_dir TEXT,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS pillars (
                 id TEXT PRIMARY KEY,
                 code TEXT,
@@ -131,6 +209,7 @@ impl Database {
                 visibility TEXT NOT NULL DEFAULT 'shared' CHECK(visibility IN ('private', 'shared')),
                 body_md TEXT NOT NULL DEFAULT '',
                 vault_path TEXT,
+                org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL,
                 updated_at TEXT NOT NULL
             );
 
@@ -145,6 +224,7 @@ impl Database {
                 target_date TEXT,
                 body_md TEXT NOT NULL DEFAULT '',
                 vault_path TEXT,
+                org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -161,6 +241,7 @@ impl Database {
                 deadline TEXT,
                 body_md TEXT NOT NULL DEFAULT '',
                 vault_path TEXT,
+                org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -181,6 +262,7 @@ impl Database {
                 storage_tier TEXT NOT NULL DEFAULT 'hot' CHECK(storage_tier IN ('hot','server','cold_nas')),
                 body_md TEXT NOT NULL DEFAULT '',
                 vault_path TEXT,
+                org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -209,6 +291,8 @@ impl Database {
                 estimated_minutes INTEGER,
                 body_md TEXT NOT NULL DEFAULT '',
                 vault_path TEXT,
+                hermes_task_id TEXT,
+                org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -227,6 +311,7 @@ impl Database {
                 max_age_days INTEGER,
                 default_assignee_id TEXT NOT NULL DEFAULT 'hermes' REFERENCES actors(id),
                 workflow_ref TEXT,
+                org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL,
                 last_verified_at TEXT,
                 last_modified_at TEXT
             );
@@ -238,7 +323,7 @@ impl Database {
                 PRIMARY KEY (doc_id, upstream_doc_id)
             );
 
-            CREATE TABLE IF NOT EXISTS tasks (
+            CREATE TABLE IF NOT EXISTS case_checklists (
                 id TEXT PRIMARY KEY,
                 case_id TEXT REFERENCES cases(id) ON DELETE CASCADE,
                 project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
@@ -254,6 +339,123 @@ impl Database {
                 ooda_doc_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            -- Hermes 1.0 ('Olympus') Native Kanban Schema inside the single unified koherent.db WAL file
+            CREATE TABLE IF NOT EXISTS tasks (
+                id                   TEXT PRIMARY KEY,
+                title                TEXT NOT NULL,
+                body                 TEXT,
+                assignee             TEXT,
+                status               TEXT NOT NULL,
+                priority             INTEGER DEFAULT 0,
+                created_by           TEXT,
+                created_at           INTEGER NOT NULL,
+                started_at           INTEGER,
+                completed_at         INTEGER,
+                workspace_kind       TEXT NOT NULL DEFAULT 'scratch',
+                workspace_path       TEXT,
+                branch_name          TEXT,
+                project_id           TEXT,
+                claim_lock           TEXT,
+                claim_expires        INTEGER,
+                tenant               TEXT,
+                result               TEXT,
+                idempotency_key      TEXT,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                worker_pid           INTEGER,
+                worker_started_at    INTEGER,
+                last_failure_error   TEXT,
+                max_runtime_seconds  INTEGER,
+                last_heartbeat_at    INTEGER,
+                current_run_id       INTEGER,
+                workflow_template_id TEXT,
+                current_step_key     TEXT,
+                skills               TEXT,
+                model_override       TEXT,
+                provider_override    TEXT,
+                reasoning_effort     TEXT,
+                max_retries          INTEGER,
+                goal_mode            INTEGER NOT NULL DEFAULT 0,
+                goal_max_turns       INTEGER,
+                completion_contract  TEXT,
+                session_id           TEXT,
+                block_kind           TEXT,
+                block_recurrences    INTEGER NOT NULL DEFAULT 0,
+                scheduled_until      INTEGER,
+                case_id              TEXT REFERENCES cases(id) ON DELETE SET NULL,
+                ooda_doc_id          TEXT REFERENCES documents(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_links (
+                parent_id  TEXT NOT NULL,
+                child_id   TEXT NOT NULL,
+                PRIMARY KEY (parent_id, child_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS task_comments (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id    TEXT NOT NULL,
+                author     TEXT NOT NULL,
+                body       TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_events (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id    TEXT NOT NULL,
+                run_id     INTEGER,
+                kind       TEXT NOT NULL,
+                payload    TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_runs (
+                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id             TEXT NOT NULL,
+                profile             TEXT,
+                step_key            TEXT,
+                status              TEXT NOT NULL,
+                claim_lock          TEXT,
+                claim_expires       INTEGER,
+                worker_pid          INTEGER,
+                worker_started_at   INTEGER,
+                max_runtime_seconds INTEGER,
+                last_heartbeat_at   INTEGER,
+                started_at          INTEGER NOT NULL,
+                ended_at            INTEGER,
+                outcome             TEXT,
+                summary             TEXT,
+                metadata            TEXT,
+                error               TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS task_attachments (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id      TEXT NOT NULL,
+                filename     TEXT NOT NULL,
+                stored_path  TEXT NOT NULL,
+                content_type TEXT,
+                size         INTEGER NOT NULL DEFAULT 0,
+                uploaded_by  TEXT,
+                created_at   INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kanban_notify_subs (
+                task_id            TEXT NOT NULL,
+                platform           TEXT NOT NULL,
+                chat_id            TEXT NOT NULL,
+                thread_id          TEXT NOT NULL DEFAULT '',
+                user_id            TEXT,
+                user_id_alt        TEXT,
+                chat_type          TEXT,
+                notifier_profile   TEXT,
+                delivery_mode      TEXT NOT NULL DEFAULT 'notify',
+                delivery_metadata  TEXT,
+                created_at         INTEGER NOT NULL,
+                last_event_id      INTEGER NOT NULL DEFAULT 0,
+                last_ping_event_id INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (task_id, platform, chat_id, thread_id)
             );
 
             CREATE TABLE IF NOT EXISTS events (
@@ -300,23 +502,43 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status);
             CREATE INDEX IF NOT EXISTS idx_cases_assignee ON cases(assignee_id);
             CREATE INDEX IF NOT EXISTS idx_cases_project ON cases(project_id);
-            CREATE INDEX IF NOT EXISTS idx_tasks_case ON tasks(case_id);
-            CREATE INDEX IF NOT EXISTS idx_tasks_ooda_doc ON tasks(ooda_doc_id);
+            CREATE INDEX IF NOT EXISTS idx_checklists_case ON case_checklists(case_id);
+            CREATE INDEX IF NOT EXISTS idx_checklists_ooda_doc ON case_checklists(ooda_doc_id);
             CREATE INDEX IF NOT EXISTS idx_notifs_recipient ON notifications(recipient_id, read_at);
+
+            -- Hermes 1.0 canonical indexes + Koherent linking indexes
+            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant);
+            CREATE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key);
+            CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_case_id ON tasks(case_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_ooda_doc_id ON tasks(ooda_doc_id);
+            CREATE INDEX IF NOT EXISTS idx_links_child ON task_links(child_id);
+            CREATE INDEX IF NOT EXISTS idx_links_parent ON task_links(parent_id);
+            CREATE INDEX IF NOT EXISTS idx_comments_task ON task_comments(task_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_runs_task ON task_runs(task_id, started_at);
+            CREATE INDEX IF NOT EXISTS idx_runs_status ON task_runs(status);
+            CREATE INDEX IF NOT EXISTS idx_attachments_task ON task_attachments(task_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_notify_task ON kanban_notify_subs(task_id);
             ",
         )?;
-        // Idempotent migration for existing SQLite databases created in E1–E6:
-        let has_hermes_col: bool = self
-            .conn
-            .prepare("PRAGMA table_info(cases)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
-            .any(|col| col == "hermes_task_id");
-        if !has_hermes_col {
-            self.conn
-                .execute("ALTER TABLE cases ADD COLUMN hermes_task_id TEXT", [])?;
-        }
+
+        // Idempotent additive migrations for pre-E8 databases (both Koherent & Hermes initialized):
+        self.ensure_column("cases", "hermes_task_id", "hermes_task_id TEXT")?;
+        self.ensure_column("cases", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column("projects", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column("pillars", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column("goals", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column("contracts", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column("documents", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column("tasks", "completion_contract", "completion_contract TEXT")?;
+        self.ensure_column("tasks", "case_id", "case_id TEXT REFERENCES cases(id) ON DELETE SET NULL")?;
+        self.ensure_column("tasks", "ooda_doc_id", "ooda_doc_id TEXT REFERENCES documents(id) ON DELETE SET NULL")?;
+
         self.seed_default_actors()?;
+        self.seed_default_orgs()?;
         Ok(())
     }
 
@@ -326,6 +548,14 @@ impl Database {
             ("pierre-emil", "human", "Pierre-Emil"),
             ("solveig", "human", "Solveig"),
             ("hermes", "agent", "Hermes Agent"),
+            ("strategist", "agent", "Strategist (Opus)"),
+            ("projektledare", "agent", "Projektledare (Sonnet/Opus)"),
+            ("concierge", "agent", "Concierge (Sonnet)"),
+            ("critic", "agent", "Critic (Opus)"),
+            ("scout", "agent", "Scout (Haiku/Local)"),
+            ("builder", "agent", "Builder (Claude Code/Sonnet)"),
+            ("writer", "agent", "Writer (Sonnet/Opus)"),
+            ("archivist", "agent", "Archivist (Haiku)"),
             ("claude-code", "agent", "Claude Code"),
             ("gemini", "agent", "Gemini CLI"),
             ("system", "system", "Koherent OODA Engine"),
@@ -334,6 +564,25 @@ impl Database {
             self.conn.execute(
                 "INSERT OR IGNORE INTO actors (id, kind, display_name, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![id, kind, name, ts],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn seed_default_orgs(&self) -> Result<()> {
+        let ts = now_iso();
+        let seeds: [(&str, &str, &str, &str); 5] = [
+            ("pierre-emil", "personal", "individual", "[\"pierre-emil\"]"),
+            ("solveig", "personal", "individual", "[\"solveig\"]"),
+            ("famille", "personal", "household", "[\"pierre-emil\",\"solveig\"]"),
+            ("merlinstruction", "professional", "internal", "[\"pierre-emil\",\"solveig\"]"),
+            ("koherent", "professional", "internal", "[\"pierre-emil\"]"),
+        ];
+        for (id, bucket, kind, members_json) in seeds {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO orgs (id, bucket, kind, status, members_json, updated_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4, ?5)",
+                params![id, bucket, kind, members_json, ts],
             )?;
         }
         Ok(())
@@ -695,9 +944,10 @@ impl Database {
         let contract_id = self.existing_id("contracts", p.contract_id.as_deref())?;
         let goal_id = self.existing_id("goals", p.goal_id.as_deref())?;
         let pillar_id = self.existing_id("pillars", p.pillar_id.as_deref())?;
+        let org_id = self.existing_id("orgs", p.org_id.as_deref())?;
         self.conn.execute(
-            "INSERT INTO projects (id, contract_id, goal_id, pillar_id, title, status, status_detail, priority, owner_id, visibility, deadline, products_dir, storage_tier, body_md, vault_path, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            "INSERT INTO projects (id, contract_id, goal_id, pillar_id, title, status, status_detail, priority, owner_id, visibility, deadline, products_dir, storage_tier, body_md, vault_path, created_at, updated_at, org_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 contract_id = COALESCE(excluded.contract_id, projects.contract_id),
                 goal_id = COALESCE(excluded.goal_id, projects.goal_id),
@@ -712,6 +962,7 @@ impl Database {
                 products_dir = COALESCE(excluded.products_dir, projects.products_dir),
                 body_md = excluded.body_md,
                 vault_path = excluded.vault_path,
+                org_id = COALESCE(excluded.org_id, projects.org_id),
                 updated_at = excluded.updated_at",
             params![
                 p.id,
@@ -730,7 +981,8 @@ impl Database {
                 body_md,
                 p.vault_path,
                 p.created_at,
-                p.updated_at
+                p.updated_at,
+                org_id
             ],
         )?;
         Ok(())
@@ -739,7 +991,7 @@ impl Database {
     pub fn list_projects(&self, viewer: &Actor) -> Result<Vec<Project>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, contract_id, goal_id, pillar_id, title, status, status_detail, priority,
-                    owner_id, visibility, deadline, products_dir, storage_tier, vault_path, created_at, updated_at
+                    owner_id, visibility, deadline, products_dir, storage_tier, vault_path, created_at, updated_at, org_id
              FROM projects
              ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, title ASC",
         )?;
@@ -764,12 +1016,13 @@ impl Database {
                 vault_path: row.get(13)?,
                 created_at: row.get(14)?,
                 updated_at: row.get(15)?,
+                org_id: row.get(16)?,
             })
         })?;
         let mut out = Vec::new();
         for r in rows {
             let p = r?;
-            if Self::can_view(viewer, &p.owner_id, p.visibility, None) {
+            if self.can_view_in_org(viewer, &p.owner_id, p.visibility, None, p.org_id.as_deref()) {
                 out.push(p);
             }
         }
@@ -797,6 +1050,14 @@ impl Database {
         let ts = now_iso();
         let project_id = self.existing_id("projects", input.project_id.as_deref())?;
         let pillar_id = self.existing_id("pillars", input.pillar_id.as_deref())?;
+        let inherited_org: Option<String> = if let Some(ref pid) = project_id {
+            self.conn
+                .query_row("SELECT org_id FROM projects WHERE id = ?1", params![pid], |r| r.get(0))
+                .optional()?
+                .flatten()
+        } else {
+            None
+        };
         let assignee_actor = self
             .get_actor(&input.assignee_id)?
             .ok_or_else(|| DbError::NotFound(format!("assignee '{}'", input.assignee_id)))?;
@@ -810,8 +1071,8 @@ impl Database {
             "INSERT INTO cases (
                 id, project_id, pillar_id, title, status, status_detail, priority,
                 owner_id, assignee_id, visibility, agent_state, workflow_ref,
-                planned_start, planned_end, due_at, estimated_minutes, body_md, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                planned_start, planned_end, due_at, estimated_minutes, body_md, created_at, updated_at, org_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 id,
                 project_id,
@@ -831,7 +1092,8 @@ impl Database {
                 input.estimated_minutes,
                 input.body_md,
                 ts,
-                ts
+                ts,
+                inherited_org
             ],
         )?;
         let case = self.get_case_unchecked(&id)?;
@@ -848,17 +1110,18 @@ impl Database {
     pub fn upsert_imported_case(&self, c: &Case) -> Result<()> {
         let project_id = self.existing_id("projects", c.project_id.as_deref())?;
         let pillar_id = self.existing_id("pillars", c.pillar_id.as_deref())?;
+        let org_id = self.existing_id("orgs", c.org_id.as_deref())?;
         self.conn.execute(
             "INSERT INTO cases (
                 id, project_id, pillar_id, title, status, status_detail, priority,
                 owner_id, assignee_id, visibility, agent_state, gate_prompt, workflow_ref,
                 lock_session, lock_acquired_at, is_now, planned_start, planned_end, due_at,
-                completed_at, estimated_minutes, body_md, vault_path, created_at, updated_at
+                completed_at, estimated_minutes, body_md, vault_path, created_at, updated_at, org_id
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23, ?24, ?25
+                ?20, ?21, ?22, ?23, ?24, ?25, ?26
              )
              ON CONFLICT(id) DO UPDATE SET
                 project_id = COALESCE(excluded.project_id, cases.project_id),
@@ -873,6 +1136,7 @@ impl Database {
                 completed_at = CASE WHEN excluded.status = 'closed' THEN excluded.completed_at ELSE cases.completed_at END,
                 body_md = excluded.body_md,
                 vault_path = excluded.vault_path,
+                org_id = COALESCE(excluded.org_id, cases.org_id),
                 updated_at = excluded.updated_at",
             params![
                 c.id,
@@ -899,7 +1163,8 @@ impl Database {
                 c.body_md,
                 c.vault_path,
                 c.created_at,
-                c.updated_at
+                c.updated_at,
+                org_id
             ],
         )?;
         Ok(())
@@ -938,6 +1203,7 @@ impl Database {
             created_at: row.get(23)?,
             updated_at: row.get(24)?,
             hermes_task_id: row.get(25)?,
+            org_id: row.get(26)?,
         })
     }
 
@@ -946,7 +1212,7 @@ impl Database {
                owner_id, assignee_id, visibility, agent_state, gate_prompt, workflow_ref,
                lock_session, lock_acquired_at, is_now, planned_start, planned_end, due_at,
                completed_at, estimated_minutes, body_md, vault_path, created_at, updated_at,
-               hermes_task_id
+               hermes_task_id, org_id
         FROM cases
     ";
 
@@ -960,8 +1226,14 @@ impl Database {
 
     pub fn get_case(&self, viewer: &Actor, id: &str) -> Result<Case> {
         let c = self.get_case_unchecked(id)?;
-        if !Self::can_view(viewer, &c.owner_id, c.visibility, Some(&c.assignee_id)) {
-            bail!(DbError::Forbidden(format!("case '{id}' is private")));
+        if !self.can_view_in_org(
+            viewer,
+            &c.owner_id,
+            c.visibility,
+            Some(&c.assignee_id),
+            c.org_id.as_deref(),
+        ) {
+            bail!(DbError::Forbidden(format!("case '{id}' is private or outside viewer orgs")));
         }
         Ok(c)
     }
@@ -978,7 +1250,13 @@ impl Database {
         let mut out = Vec::new();
         for r in rows {
             let c = r?;
-            if !Self::can_view(viewer, &c.owner_id, c.visibility, Some(&c.assignee_id)) {
+            if !self.can_view_in_org(
+                viewer,
+                &c.owner_id,
+                c.visibility,
+                Some(&c.assignee_id),
+                c.org_id.as_deref(),
+            ) {
                 continue;
             }
             if !filter.include_closed && filter.status.is_none() && c.status == Status::Closed {
@@ -1214,7 +1492,7 @@ impl Database {
 
     pub fn upsert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (
+            "INSERT INTO case_checklists (
                 id, case_id, project_id, title, done, assignee_id, is_now,
                 planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
                 created_at, updated_at
@@ -1222,7 +1500,7 @@ impl Database {
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 done = excluded.done,
-                completed_at = COALESCE(excluded.completed_at, tasks.completed_at),
+                completed_at = COALESCE(excluded.completed_at, case_checklists.completed_at),
                 sort_order = excluded.sort_order,
                 updated_at = excluded.updated_at",
             params![
@@ -1324,7 +1602,7 @@ impl Database {
             "SELECT id, case_id, project_id, title, done, assignee_id, is_now,
                     planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
                     created_at, updated_at
-             FROM tasks
+             FROM case_checklists
              WHERE case_id = ?1
              ORDER BY sort_order ASC, created_at ASC",
         )?;
@@ -1338,7 +1616,7 @@ impl Database {
             "SELECT id, case_id, project_id, title, done, assignee_id, is_now,
                     planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
                     created_at, updated_at
-             FROM tasks
+             FROM case_checklists
              WHERE ooda_doc_id IS NOT NULL AND done = 0
              ORDER BY created_at ASC",
         )?;
@@ -1354,7 +1632,7 @@ impl Database {
                 "SELECT id, case_id, project_id, title, done, assignee_id, is_now,
                         planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
                         created_at, updated_at
-                 FROM tasks WHERE id = ?1",
+                 FROM case_checklists WHERE id = ?1",
                 params![task_id],
                 Self::map_task_row,
             )
@@ -1369,14 +1647,14 @@ impl Database {
         let ts = now_iso();
         let completed_at = if new_done { Some(ts.clone()) } else { None };
         self.conn.execute(
-            "UPDATE tasks SET done = ?1, completed_at = ?2, updated_at = ?3 WHERE id = ?4",
+            "UPDATE case_checklists SET done = ?1, completed_at = ?2, updated_at = ?3 WHERE id = ?4",
             params![i64::from(new_done), completed_at, ts, task_id],
         )?;
         let updated: Task = self.conn.query_row(
             "SELECT id, case_id, project_id, title, done, assignee_id, is_now,
                     planned_start, planned_end, due_at, completed_at, sort_order, ooda_doc_id,
                     created_at, updated_at
-             FROM tasks WHERE id = ?1",
+             FROM case_checklists WHERE id = ?1",
             params![task_id],
             Self::map_task_row,
         )?;
@@ -1461,9 +1739,7 @@ impl Database {
             .collect();
         let unread_notifications = self.list_unread_notifications(viewer).unwrap_or_default();
         let unread_notifications_count = unread_notifications.len();
-        let hermes_cards = crate::hermes1::read_hermes1_cards_snapshot(
-            &crate::hermes1::default_hermes_kanban_db(),
-        );
+        let hermes_cards = self.read_hermes1_cards_for_viewer(viewer);
 
         Ok(SummaryPayload {
             actor_id: viewer.id.clone(),

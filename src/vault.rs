@@ -1,92 +1,104 @@
-use crate::db::{Database, now_iso};
+use crate::db::{Database, now_iso, slugify};
 use crate::models::{
-    AgentState, Case, Contract, Goal, Pillar, Priority, Project, Status, Task, VaultImportStats,
-    Visibility,
+    AgentState, Case, Contract, Goal, OrgRecord, Pillar, Priority, Project, Status, Task,
+    VaultImportStats, Visibility,
 };
+use crate::orgs::parse_org_yaml;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Non-destructively imports `planning/` (Pillars, Goals, Contracts, Projects, Cases, and Task checkboxes)
-/// from an Obsidian Life OS Vault into SQLite. Never writes to or alters any Vault file.
+/// Non-destructively imports both the Two-Bucket multi-tenant tree (`personal/<org>/` + `professional/<org>/`)
+/// and top-level `planning/` (Pillars, Goals, Contracts, Projects, Cases, and Task checkboxes) into SQLite.
+/// Automatically skips `status: inactive` organizations during scheduled imports.
 pub fn import_vault(db: &Database, vault_dir: &Path) -> Result<VaultImportStats> {
     let mut stats = VaultImportStats::default();
     let ts = now_iso();
 
-    // 1. Import Meta-Pillar F0 + planning/pillars/*.md
+    // 0. Discover Two-Bucket Multi-Tenant Organizations (`personal/<org>/` & `professional/<org>/`)
+    for bucket in ["personal", "professional"] {
+        let bucket_dir = vault_dir.join(bucket);
+        let Ok(entries) = std::fs::read_dir(&bucket_dir) else {
+            continue;
+        };
+        let mut org_dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        org_dirs.sort();
+
+        for org_dir in org_dirs {
+            let Some(raw_name) = org_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let org_slug = slugify(raw_name);
+            if org_slug.is_empty() {
+                continue;
+            }
+            let fallback_kind = match (bucket, org_slug.as_str()) {
+                ("personal", "famille") => "household",
+                ("personal", _) => "individual",
+                ("professional", "merlinstruction" | "koherent") => "internal",
+                _ => "client",
+            };
+            let yaml_raw = std::fs::read_to_string(org_dir.join("org.yaml")).unwrap_or_default();
+            let (parsed_bucket, kind, status, mut members, parent_org) =
+                parse_org_yaml(&yaml_raw, bucket, fallback_kind);
+            if yaml_raw.is_empty() && matches!(org_slug.as_str(), "famille" | "merlinstruction") {
+                members = vec!["pierre-emil".to_string(), "solveig".to_string()];
+            } else if yaml_raw.is_empty() && org_slug == "solveig" {
+                members = vec!["solveig".to_string()];
+            }
+            let org = OrgRecord {
+                id: org_slug.clone(),
+                bucket: parsed_bucket,
+                kind: kind.clone(),
+                status: status.clone(),
+                members,
+                parent_org_id: parent_org.or_else(|| {
+                    (kind == "client").then(|| "koherent".to_string())
+                }),
+                root_dir: Some(org_dir.display().to_string()),
+                updated_at: ts.clone(),
+            };
+            db.upsert_org(&org)?;
+            stats.orgs_imported += 1;
+
+            if status == "inactive" {
+                stats.orgs_skipped_inactive += 1;
+                continue;
+            }
+
+            let planning_root = if org_dir.join("planning").is_dir() {
+                org_dir.join("planning")
+            } else {
+                org_dir.clone()
+            };
+            import_planning_root(
+                db,
+                &org_dir,
+                &planning_root,
+                Some(&org_slug),
+                &ts,
+                &mut stats,
+            )?;
+        }
+    }
+
+    // 1. Import Meta-Pillar F0 + top-level `planning/` (backward-compatible Life OS v3.1 layout)
     let f0_path = vault_dir.join("ai/f0-coherent-work.md");
     if f0_path.is_file() {
         import_pillar_file(db, &f0_path, "f0-coherent-work", &ts)?;
         stats.pillars_imported += 1;
     }
-    for path in sorted_md_files(&vault_dir.join("planning/pillars")) {
-        let Some(stem) = clean_stem(&path) else {
-            continue;
-        };
-        if let Err(e) = import_pillar_file(db, &path, &stem, &ts) {
-            stats
-                .warnings
-                .push(format!("pillar {}: {e}", path.display()));
-        } else {
-            stats.pillars_imported += 1;
-        }
-    }
-
-    // 2. Import planning/goals/*.md
-    for path in sorted_md_files(&vault_dir.join("planning/goals")) {
-        let Some(stem) = clean_stem(&path) else {
-            continue;
-        };
-        if let Err(e) = import_goal_file(db, &path, &stem, &ts) {
-            stats.warnings.push(format!("goal {}: {e}", path.display()));
-        } else {
-            stats.goals_imported += 1;
-        }
-    }
-
-    // 3. Import planning/contracts/*.md (excludes records/ subfolder automatically since sorted_md_files is flat)
-    for path in sorted_md_files(&vault_dir.join("planning/contracts")) {
-        let Some(stem) = clean_stem(&path) else {
-            continue;
-        };
-        if let Err(e) = import_contract_file(db, &path, &stem, &ts) {
-            stats
-                .warnings
-                .push(format!("contract {}: {e}", path.display()));
-        } else {
-            stats.contracts_imported += 1;
-        }
-    }
-
-    // 4. Import planning/projects/*.md
-    for path in sorted_md_files(&vault_dir.join("planning/projects")) {
-        let Some(stem) = clean_stem(&path) else {
-            continue;
-        };
-        if let Err(e) = import_project_file(db, vault_dir, &path, &stem, &ts) {
-            stats
-                .warnings
-                .push(format!("project {}: {e}", path.display()));
-        } else {
-            stats.projects_imported += 1;
-        }
-    }
-
-    // 5. Import planning/cases/*.md + embedded checkboxes
-    for path in sorted_md_files(&vault_dir.join("planning/cases")) {
-        let Some(stem) = clean_stem(&path) else {
-            continue;
-        };
-        match import_case_file(db, &path, &stem, &ts) {
-            Ok(task_cnt) => {
-                stats.cases_imported += 1;
-                stats.tasks_imported += task_cnt;
-            }
-            Err(e) => {
-                stats.warnings.push(format!("case {}: {e}", path.display()));
-            }
-        }
-    }
+    import_planning_root(
+        db,
+        vault_dir,
+        &vault_dir.join("planning"),
+        None,
+        &ts,
+        &mut stats,
+    )?;
 
     let _ = db.record_event(
         "system",
@@ -97,6 +109,111 @@ pub fn import_vault(db: &Database, vault_dir: &Path) -> Result<VaultImportStats>
     )?;
 
     Ok(stats)
+}
+
+fn import_planning_root(
+    db: &Database,
+    root_dir: &Path,
+    planning_dir: &Path,
+    explicit_org: Option<&str>,
+    ts: &str,
+    stats: &mut VaultImportStats,
+) -> Result<()> {
+    for path in sorted_md_files(&planning_dir.join("pillars")) {
+        let Some(stem) = clean_stem(&path) else {
+            continue;
+        };
+        if let Err(e) = import_pillar_file(db, &path, &stem, ts) {
+            stats
+                .warnings
+                .push(format!("pillar {}: {e}", path.display()));
+        } else {
+            stats.pillars_imported += 1;
+        }
+    }
+
+    for path in sorted_md_files(&planning_dir.join("goals")) {
+        let Some(stem) = clean_stem(&path) else {
+            continue;
+        };
+        if let Err(e) = import_goal_file(db, &path, &stem, ts) {
+            stats.warnings.push(format!("goal {}: {e}", path.display()));
+        } else {
+            stats.goals_imported += 1;
+        }
+    }
+
+    for path in sorted_md_files(&planning_dir.join("contracts")) {
+        let Some(stem) = clean_stem(&path) else {
+            continue;
+        };
+        if let Err(e) = import_contract_file(db, &path, &stem, ts) {
+            stats
+                .warnings
+                .push(format!("contract {}: {e}", path.display()));
+        } else {
+            stats.contracts_imported += 1;
+        }
+    }
+
+    for path in sorted_md_files(&planning_dir.join("projects")) {
+        let Some(stem) = clean_stem(&path) else {
+            continue;
+        };
+        if let Err(e) = import_project_file(db, root_dir, &path, &stem, explicit_org, ts) {
+            stats
+                .warnings
+                .push(format!("project {}: {e}", path.display()));
+        } else {
+            stats.projects_imported += 1;
+        }
+    }
+
+    for path in sorted_md_files(&planning_dir.join("cases")) {
+        let Some(stem) = clean_stem(&path) else {
+            continue;
+        };
+        match import_case_file(db, &path, &stem, explicit_org, ts) {
+            Ok(task_cnt) => {
+                stats.cases_imported += 1;
+                stats.tasks_imported += task_cnt;
+            }
+            Err(e) => {
+                stats.warnings.push(format!("case {}: {e}", path.display()));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn infer_org_id(
+    fm: &HashMap<String, String>,
+    stem: &str,
+    owner_id: &str,
+    pillar_id: Option<&str>,
+    explicit_org: Option<&str>,
+) -> Option<String> {
+    if let Some(org) = explicit_org {
+        return Some(org.to_string());
+    }
+    if let Some(fm_org) = fm.get("org").filter(|s| !s.is_empty()) {
+        return Some(slugify(fm_org));
+    }
+    let lower = stem.to_lowercase();
+    if lower.contains("merlinstruction") || lower.contains("elever") || lower.contains("couple-sain") {
+        return Some("merlinstruction".to_string());
+    }
+    if lower.contains("famille") || lower.contains("enfants") || lower.contains("loup") || lower.contains("etienne") {
+        return Some("famille".to_string());
+    }
+    if pillar_id.is_some_and(is_personal_pillar_slug) {
+        return Some(owner_id.to_string());
+    }
+    if lower.contains("koherent") {
+        return Some("koherent".to_string());
+    }
+    None
 }
 
 fn sorted_md_files(dir: &Path) -> Vec<PathBuf> {
@@ -365,6 +482,7 @@ fn import_project_file(
     vault_dir: &Path,
     path: &Path,
     stem: &str,
+    explicit_org: Option<&str>,
     ts: &str,
 ) -> Result<()> {
     let raw = std::fs::read_to_string(path)
@@ -387,6 +505,13 @@ fn import_project_file(
     } else {
         Visibility::Shared
     };
+    let org_id = infer_org_id(&fm, stem, &owner_id, pillar_id.as_deref(), explicit_org);
+    let products_dir = extract_products_dir(vault_dir, body).or_else(|| {
+        explicit_org.and_then(|_| {
+            let candidate = vault_dir.join("products");
+            candidate.is_dir().then(|| candidate.display().to_string())
+        })
+    });
 
     let project = Project {
         id: stem.to_string(),
@@ -400,9 +525,10 @@ fn import_project_file(
         owner_id,
         visibility,
         deadline: fm.get("deadline").filter(|s| !s.is_empty()).cloned(),
-        products_dir: extract_products_dir(vault_dir, body),
+        products_dir,
         storage_tier: "hot".to_string(),
         vault_path: Some(path.display().to_string()),
+        org_id,
         created_at: fm
             .get("created")
             .filter(|s| !s.is_empty())
@@ -413,7 +539,13 @@ fn import_project_file(
     db.upsert_project(&project, body)
 }
 
-fn import_case_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<usize> {
+fn import_case_file(
+    db: &Database,
+    path: &Path,
+    stem: &str,
+    explicit_org: Option<&str>,
+    ts: &str,
+) -> Result<usize> {
     let raw =
         std::fs::read_to_string(path).with_context(|| format!("reading case {}", path.display()))?;
     let (fm, body) = parse_frontmatter_and_body(&raw);
@@ -498,6 +630,8 @@ fn import_case_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<
         None
     };
 
+    let org_id = infer_org_id(&fm, stem, &owner_id, pillar_id.as_deref(), explicit_org);
+
     let case = Case {
         id: stem.to_string(),
         project_id: project_id.clone(),
@@ -527,6 +661,7 @@ fn import_case_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<
         body_md: body.to_string(),
         vault_path: Some(path.display().to_string()),
         hermes_task_id: None,
+        org_id,
         created_at,
         updated_at,
     };

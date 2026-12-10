@@ -4,11 +4,11 @@ Local-first human & agentic Life OS engine built in Rust + QML/Qt6 Quick for **O
 
 ---
 
-## Architecture (Etapps E1–E7)
+## Architecture (Etapps E1–E8)
 
 | Component | Path | Role |
 |---|---|---|
-| **Core Engine, CLI, HTTP/SSE, MCP, CalDAV & Notifications** | `src/` (`koherent`) | Single static Rust binary over SQLite WAL: Life OS hierarchy (`Pillar → Goal → Contract → Project → Case → Task`), `BLAKE3` OODA Document Manifests, two-way **Hermes 1.0 ("Olympus")** `kanban.db` sync, multi-device `koherent_notify` notification bus, Zitadel OIDC + PKCE `S256`, JSON-RPC MCP server, RFC 5545 CalDAV/iCal, and 3-tier NAS storage tiering |
+| **Unified Engine (`koherent.db` = `HERMES_KANBAN_DB`)** | `src/` (`koherent`) | Single physical SQLite WAL database shared directly by Rust `koherent` (`orgs`, `pillars`, `goals`, `contracts`, `projects`, `cases`, `case_checklists`, `documents` `BLAKE3` OODA, `notifications`) and Hermes 1.0 Python (`tasks`, `task_links`, `task_runs`, `task_comments`, `task_events`, `task_attachments`, `kanban_notify_subs`) with additive `case_id` & `ooda_doc_id` columns, 120s `busy_timeout`, multi-tenant `orgs` NDA fencing, Zitadel OIDC + PKCE `S256`, MCP, CalDAV, and 3-tier NAS storage |
 | **Omarchy `"Tasks"` KeyboardPanel** | `omarchy-plugin/pierre-emil.koherent/` | Event-driven Quickshell `KeyboardPanel` (`FileView` zero-polling) with inline Quick-Add (`Enter` save, `Ctrl+Enter` dispatch to Hermes 1.0), 4 views (`Today`, `Cases`, `Hermes 1`, `Alerts`), inline reply to Hermes human waits, and `omarchy-notification-send` (`--sticky` & `--action` buttons) |
 | **Omarchy Bar Calendar (`Intemporel`)** | `~/.config/omarchy/plugins/intemporel/` + `~/.config/intemporel/calendars.jsonc` | Drop-in center clock & ICS calendar displaying Koherent scheduled blocks, `[DUE]` deadlines, `[DONE]` completions (`calendar-<actor>.ics`), and Google Calendar `.ics` meetings |
 | **Hermes 1.0 Native Plugin (Manifest v2)** | `hermes-plugin/` (`~/.hermes/plugins/koherent/`) | Native Hermes 1.0 ("Olympus") plugin providing `koherent_notify` and `koherent_sync` tools plus `on_kanban_dispatch_tick` and `on_kanban_worker_exited` hooks |
@@ -48,10 +48,19 @@ koherent --actor solveig summary
 # Set active Now task (instantly updates Omarchy Tasks Bar & Native App)
 koherent now <case_id>
 
-# Two-way Hermes 1.0 ("Olympus") kanban.db integration
+# Two-way Hermes 1.0 ("Olympus") unified kanban.db & archivist hook
 koherent hermes sync
-koherent hermes dispatch <case_id>
+koherent hermes dispatch <case_id> --profile builder
 koherent hermes reply <case_or_hermes_id> --message "Use the 2015 edition"
+koherent hermes on-exit
+
+# Multi-tenant organizations (`personal/` + `professional/`) & Strategic Cadence onboarding
+koherent org list
+koherent org init-client <client-slug>
+koherent org set-status <client-slug> inactive --offload
+
+# Bootstrap all 8 Hermes 1.0 persona profiles + review_chain guards
+~/.hermes/hermes-agent/venv/bin/python scripts/bootstrap-hermes-fleet.py
 
 # Multi-device agent/CLI notification tool (Omarchy desktop --sticky/--action + GrapheneOS ntfy)
 koherent --actor hermes notify "Module 4 Ready" "All 14 citations verified." \
@@ -101,3 +110,4 @@ koherent --actor hermes mcp
 - `contracts/e5-storage-tiering.md`
 - `contracts/e6-desktop-deploy.md`
 - `contracts/e7-ux-hermes1-calendar-notify.md`
+- `contracts/e8-unified-hermes1-architecture.md`

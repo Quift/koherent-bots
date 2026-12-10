@@ -219,12 +219,18 @@ impl Database {
             params![doc_id],
         )?;
 
-        // Auto-complete any open OODA task for this document.
+        // Auto-complete any open OODA checklist item AND native Hermes 1.0 kanban card for this document.
         self.conn.execute(
-            "UPDATE tasks
+            "UPDATE case_checklists
              SET done = 1, completed_at = ?1, updated_at = ?1
              WHERE ooda_doc_id = ?2 AND done = 0",
             params![ts, doc_id],
+        )?;
+        self.conn.execute(
+            "UPDATE tasks
+             SET status = 'done', completed_at = ?1, result = 'BLAKE3 verified fresh'
+             WHERE ooda_doc_id = ?2 AND status NOT IN ('done', 'cancelled', 'archived')",
+            params![Utc::now().timestamp(), doc_id],
         )?;
 
         let updated = self.get_document(doc_id)?;
@@ -238,9 +244,45 @@ impl Database {
         Ok((updated, ev))
     }
 
+    fn resolve_doc_org_id(&self, doc: &Document) -> Option<String> {
+        let direct: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT org_id FROM documents WHERE id = ?1",
+                params![doc.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        if direct.is_some() {
+            return direct;
+        }
+        if let Some(ref pid) = doc.project_id {
+            return self
+                .conn
+                .query_row(
+                    "SELECT org_id FROM projects WHERE id = ?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .flatten();
+        }
+        None
+    }
+
     /// Runs the OODA Document Loop (Observe disk hashes -> Orient dependencies/age -> Decide & emit tasks).
+    /// Automatically skips documents belonging to `status: inactive` organizations (0 tokens / 0 disk I/O).
     pub fn scan_documents(&self, actor: &Actor) -> Result<(OodaScanReport, Option<EventRecord>)> {
-        let initial_docs = self.list_documents(None)?;
+        let initial_docs: Vec<Document> = self
+            .list_documents(None)?
+            .into_iter()
+            .filter(|d| self.is_org_active(self.resolve_doc_org_id(d).as_deref()))
+            .collect();
         let ts = now_iso();
 
         // Pass 1: Observe current disk hashes & file sizes.
@@ -270,7 +312,11 @@ impl Database {
         }
 
         // Pass 2: Orient & Decide (check missing, upstream BLAKE3 drift, and max_age_days).
-        let docs = self.list_documents(None)?;
+        let docs: Vec<Document> = self
+            .list_documents(None)?
+            .into_iter()
+            .filter(|d| self.is_org_active(self.resolve_doc_org_id(d).as_deref()))
+            .collect();
         let mut findings = Vec::new();
         let mut fresh_count = 0usize;
         let mut stale_count = 0usize;
@@ -372,11 +418,16 @@ impl Database {
             match target_state {
                 FreshnessState::Fresh => {
                     fresh_count += 1;
-                    // Close any previously open missing-file OODA task automatically if no drift remains.
+                    // Close any previously open missing-file OODA checklist item & Hermes card if no drift remains.
                     self.conn.execute(
-                        "UPDATE tasks SET done = 1, completed_at = ?1, updated_at = ?1
+                        "UPDATE case_checklists SET done = 1, completed_at = ?1, updated_at = ?1
                          WHERE ooda_doc_id = ?2 AND done = 0",
                         params![ts, doc.id],
+                    )?;
+                    self.conn.execute(
+                        "UPDATE tasks SET status = 'done', completed_at = ?1
+                         WHERE ooda_doc_id = ?2 AND status NOT IN ('done', 'cancelled', 'archived')",
+                        params![Utc::now().timestamp(), doc.id],
                     )?;
                 }
                 FreshnessState::Missing | FreshnessState::Stale => {
@@ -439,7 +490,7 @@ impl Database {
         let existing_open: Option<String> = self
             .conn
             .query_row(
-                "SELECT id FROM tasks WHERE ooda_doc_id = ?1 AND done = 0 LIMIT 1",
+                "SELECT id FROM case_checklists WHERE ooda_doc_id = ?1 AND done = 0 LIMIT 1",
                 params![doc.id],
                 |r| r.get(0),
             )
@@ -452,10 +503,62 @@ impl Database {
         };
         let title = format!("[OODA] {action_verb}: {} ({reason})", doc.title);
         let ts = now_iso();
+        let org_id = self.resolve_doc_org_id(doc);
+        let hermes_persona = if doc.default_assignee_id == "hermes" {
+            if doc.doc_kind == "spec" || doc.file_path.ends_with(".rs") || doc.file_path.ends_with(".qml") {
+                "builder"
+            } else {
+                "writer"
+            }
+        } else {
+            doc.default_assignee_id.as_str()
+        };
+
+        // Ensure a corresponding native Hermes 1.0 refresh card exists in `tasks` inside the unified koherent.db!
+        let idem_key = format!("ooda:{}", doc.id);
+        let existing_hermes: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM tasks WHERE idempotency_key = ?1 AND status NOT IN ('done', 'cancelled', 'archived') LIMIT 1",
+                params![idem_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let card_body = format!(
+            "Reviews: critic\nOODA Document ID: `{}`\nFile Path: `{}`\nReason: {}\n\nAfter updating the file on disk, run `koherent --actor hermes doc verify {}`.",
+            doc.id, doc.file_path, reason, doc.id
+        );
+        if let Some(hid) = existing_hermes {
+            let _ = self.conn.execute(
+                "UPDATE tasks SET title = ?1, body = ?2, assignee = ?3 WHERE id = ?4",
+                params![title, card_body, hermes_persona, hid],
+            );
+        } else {
+            let hid = format!("t_ooda_{}", &doc.id.chars().take(18).collect::<String>());
+            let _ = self.conn.execute(
+                "INSERT OR REPLACE INTO tasks (
+                    id, title, body, assignee, status, priority, created_by, created_at,
+                    workspace_kind, project_id, tenant, idempotency_key, skills, goal_mode,
+                    case_id, ooda_doc_id
+                 ) VALUES (?1, ?2, ?3, ?4, 'ready', 20, 'system', ?5, 'scratch', ?6, ?7, ?8, '[\"koherent\"]', 1, ?9, ?10)",
+                params![
+                    hid,
+                    title,
+                    card_body,
+                    hermes_persona,
+                    Utc::now().timestamp(),
+                    doc.project_id,
+                    org_id,
+                    idem_key,
+                    doc.case_id,
+                    doc.id
+                ],
+            );
+        }
 
         if let Some(tid) = existing_open {
             self.conn.execute(
-                "UPDATE tasks SET title = ?1, assignee_id = ?2, updated_at = ?3 WHERE id = ?4",
+                "UPDATE case_checklists SET title = ?1, assignee_id = ?2, updated_at = ?3 WHERE id = ?4",
                 params![title, doc.default_assignee_id, ts, tid],
             )?;
             return Ok(tid);

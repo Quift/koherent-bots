@@ -195,10 +195,16 @@ enum Commands {
         action: NotificationCommands,
     },
 
-    /// Two-way integration with Hermes 1.0 ("Olympus") kanban.db
+    /// Two-way integration with Hermes 1.0 ("Olympus") unified kanban.db
     Hermes {
         #[command(subcommand)]
         action: HermesCommands,
+    },
+
+    /// Multi-tenant organization management (personal/ + professional/, client onboarding & active/inactive fencing)
+    Org {
+        #[command(subcommand)]
+        action: OrgCommands,
     },
 
     /// Run the JSON-RPC 2.0 Model Context Protocol (MCP) server over stdin/stdout
@@ -308,6 +314,32 @@ enum HermesCommands {
         message: String,
         #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB", default_value_os_t = default_hermes_kanban_db())]
         kanban_db: PathBuf,
+    },
+    /// Deterministic archivist post-exit hook (BLAKE3 verify + case closure + gate sync)
+    OnExit {
+        #[arg(long)]
+        task_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum OrgCommands {
+    /// List organizations visible to the active actor
+    List,
+    /// Initialize a new consulting client under <vault>/professional/<slug>/ with F1–F9 pillars & Scout onboarding card
+    InitClient {
+        slug: String,
+        #[arg(long, default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        vault: PathBuf,
+    },
+    /// Flip an org between active and inactive (freezes Hermes kanban, skips OODA, optionally offloads cold NAS media)
+    SetStatus {
+        org_id: String,
+        status: String,
+        #[arg(long)]
+        offload: bool,
+        #[arg(long, env = "KOHERENT_NAS_COLD_DIR", default_value = "/mnt/zyxel-nas/koherent-cold")]
+        nas_cold_dir: PathBuf,
     },
 }
 
@@ -949,6 +981,79 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::json!({ "ok": true }));
                 } else {
                     println!("Replied and unblocked {case_or_hermes_id}");
+                }
+            }
+            HermesCommands::OnExit { task_id } => {
+                let rep = db.archivist_on_worker_exit(&actor, task_id.as_deref())?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "Archivist exit: {} tasks inspected | {} docs BLAKE3-verified | {} cases closed | {} gates synced",
+                        rep.tasks_inspected, rep.docs_verified, rep.cases_closed, rep.gates_synced
+                    );
+                }
+            }
+        },
+        Commands::Org { action } => match action {
+            OrgCommands::List => {
+                let orgs = db.list_orgs(&actor)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&orgs)?);
+                } else {
+                    for o in &orgs {
+                        println!(
+                            "[{:8}] {:16} ({}/{}) members=[{}]",
+                            o.status,
+                            o.id,
+                            o.bucket,
+                            o.kind,
+                            o.members.join(", ")
+                        );
+                    }
+                }
+            }
+            OrgCommands::InitClient { slug, vault } => {
+                let (org, card_id) = db.init_client_org(&actor, &vault, &slug)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "org": org,
+                            "onboarding_task_id": card_id
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Initialized client org '{}' at {} -> Hermes Card #1 {} (@scout)",
+                        org.id,
+                        org.root_dir.unwrap_or_default(),
+                        card_id
+                    );
+                }
+            }
+            OrgCommands::SetStatus {
+                org_id,
+                status,
+                offload,
+                nas_cold_dir,
+            } => {
+                let cold = offload.then_some(nas_cold_dir.as_path());
+                let (org, cards, files) = db.set_org_status(&actor, &org_id, &status, cold)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "org": org,
+                            "kanban_cards_affected": cards,
+                            "files_offloaded": files
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Org '{}' -> {} ({} kanban cards updated, {} heavy files offloaded)",
+                        org.id, org.status, cards, files
+                    );
                 }
             }
         },

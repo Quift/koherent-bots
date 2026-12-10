@@ -209,6 +209,18 @@ impl FromStr for FreshnessState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrgRecord {
+    pub id: String,
+    pub bucket: String,
+    pub kind: String,
+    pub status: String,
+    pub members: Vec<String>,
+    pub parent_org_id: Option<String>,
+    pub root_dir: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Actor {
     pub id: String,
     pub kind: String,
@@ -276,6 +288,8 @@ pub struct Project {
     pub products_dir: Option<String>,
     pub storage_tier: String,
     pub vault_path: Option<String>,
+    #[serde(default)]
+    pub org_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -307,6 +321,8 @@ pub struct Case {
     pub vault_path: Option<String>,
     #[serde(default)]
     pub hermes_task_id: Option<String>,
+    #[serde(default)]
+    pub org_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -490,7 +506,17 @@ pub struct SummaryPayload {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchivistExitReport {
+    pub docs_verified: usize,
+    pub cases_closed: usize,
+    pub gates_synced: usize,
+    pub tasks_inspected: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VaultImportStats {
+    pub orgs_imported: usize,
+    pub orgs_skipped_inactive: usize,
     pub pillars_imported: usize,
     pub goals_imported: usize,
     pub contracts_imported: usize,

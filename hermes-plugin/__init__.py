@@ -1,13 +1,12 @@
 """Koherent Life OS native Hermes 1.0 ('Olympus') plugin.
 
-Provides:
-- ``koherent_notify``: multi-device notification tool targeting Pierre-Emil's & Solveig's
-  Omarchy desktops (urgency, Nerd Font glyph, sticky, action buttons, replace_key) and
-  GrapheneOS Pixel 11 push (via KOHERENT_NTFY_URL).
-- ``koherent_sync``: explicit two-way reconciliation between ``~/.hermes/kanban.db`` and
-  ``~/.local/share/koherent/koherent.db``.
-- ``on_kanban_dispatch_tick`` & ``on_kanban_worker_exited`` observer hooks keeping the
-  Omarchy ``Tasks`` panel and ``Intemporel`` calendar synchronized live.
+Unified Architecture (koherent.db = HERMES_KANBAN_DB):
+- Pins ``HERMES_KANBAN_DB`` to ``~/.local/share/koherent/koherent.db`` so Hermes 1.0 and
+  Koherent (Rust) share one physical SQLite WAL database with zero dual-DB drift.
+- Provides ``koherent_notify`` (multi-device Omarchy desktop + GrapheneOS notification tool)
+  and ``koherent_sync`` (explicit reconciliation tool).
+- Wires ``on_kanban_worker_exited`` -> ``koherent hermes on-exit`` (deterministic ``archivist``
+  BLAKE3 verification, parent case closure, and 1:1 ``blocked_on_human`` Omarchy Bar bridge).
 """
 from __future__ import annotations
 
@@ -20,6 +19,9 @@ from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
+
+_DEFAULT_UNIFIED_DB = str(Path.home() / ".local" / "share" / "koherent" / "koherent.db")
+os.environ.setdefault("HERMES_KANBAN_DB", _DEFAULT_UNIFIED_DB)
 
 _LAST_TICK_SYNC_MONOTONIC: float = 0.0
 
@@ -74,7 +76,7 @@ _SYNC_PARAMETERS: dict[str, Any] = {
     "properties": {
         "profile": {
             "type": "string",
-            "description": "Default Hermes profile for newly pushed Koherent cases (default: default).",
+            "description": "Default Hermes profile for newly pushed Koherent cases (default: builder).",
         }
     },
 }
@@ -149,9 +151,9 @@ def _make_notify_handler(plugin_cfg: dict[str, Any]):
 
 def _make_sync_handler(plugin_cfg: dict[str, Any]):
     def koherent_sync(args: dict[str, Any], **_: Any) -> str:
-        profile = "default"
+        profile = "builder"
         if isinstance(args, dict) and args.get("profile"):
-            profile = str(args["profile"]).strip() or "default"
+            profile = str(args["profile"]).strip() or "builder"
         try:
             rc, out, err = _run_koherent(plugin_cfg, ["hermes", "sync", "--profile", profile])
         except Exception as exc:
@@ -164,9 +166,13 @@ def _make_sync_handler(plugin_cfg: dict[str, Any]):
 
 
 def register(ctx) -> None:
-    """Register Koherent tools and kanban observer hooks with Hermes 1.0."""
+    """Register Koherent tools, unified DB pin, and archivist/gate hooks with Hermes 1.0."""
     raw_cfg = getattr(ctx, "plugin_config", None)
     plugin_cfg: dict[str, Any] = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    unified_db = str(plugin_cfg.get("unified_db") or _DEFAULT_UNIFIED_DB).strip()
+    if unified_db:
+        os.environ.setdefault("HERMES_KANBAN_DB", unified_db)
+
     try:
         min_interval = max(2, int(plugin_cfg.get("sync_interval_seconds", 15)))
     except Exception:
@@ -190,7 +196,7 @@ def register(ctx) -> None:
     )
 
     sync_desc = (
-        "Run an immediate two-way sync between Hermes 1.0 kanban.db and Koherent Life OS koherent.db."
+        "Run an immediate reconciliation and snapshot refresh on the unified Koherent/Hermes 1.0 koherent.db."
     )
     ctx.register_tool(
         name="koherent_sync",
@@ -218,13 +224,17 @@ def register(ctx) -> None:
         except Exception:
             log.debug("koherent: tick sync skipped", exc_info=True)
 
-    def on_worker_exited(**_: Any) -> None:
+    def on_worker_exited(task_id: str | None = None, **kw: Any) -> None:
         global _LAST_TICK_SYNC_MONOTONIC
         _LAST_TICK_SYNC_MONOTONIC = time.monotonic()
+        tid = task_id or kw.get("id")
+        argv = ["hermes", "on-exit"]
+        if tid:
+            argv.extend(["--task-id", str(tid)])
         try:
-            _run_koherent(plugin_cfg, ["hermes", "sync"], timeout=8.0)
+            _run_koherent(plugin_cfg, argv, timeout=10.0)
         except Exception:
-            log.debug("koherent: worker-exited sync skipped", exc_info=True)
+            log.debug("koherent: archivist on-exit hook skipped", exc_info=True)
 
     ctx.register_hook("on_kanban_dispatch_tick", on_dispatch_tick)
     ctx.register_hook("on_kanban_worker_exited", on_worker_exited)
