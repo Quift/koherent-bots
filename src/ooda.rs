@@ -538,7 +538,7 @@ impl Database {
                 params![title, card_body, hermes_persona, hid],
             );
         } else {
-            let hid = format!("t_ooda_{}", &doc.id.chars().take(18).collect::<String>());
+            let hid = format!("t_ooda_{}", doc.id.chars().take(18).collect::<String>());
             let _ = self.conn.execute(
                 "INSERT OR REPLACE INTO tasks (
                     id, title, body, assignee, status, priority, created_by, created_at,

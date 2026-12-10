@@ -251,7 +251,7 @@ fn grace_window_protects_recently_closed_projects_and_hourly_backup_creates_vali
 
     // Run hourly online SQLite VACUUM INTO + incremental file backup to NAS!
     let backup_rep = db
-        .run_hourly_nas_backup(&pe, &nas_backup, &[recent_dir.clone()])
+        .run_hourly_nas_backup(&pe, &nas_backup, std::slice::from_ref(&recent_dir))
         .unwrap();
     assert!(!backup_rep.db_blake3.is_empty());
     assert_eq!(backup_rep.files_synced, 2);

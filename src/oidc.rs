@@ -110,6 +110,7 @@ pub fn base64url_encode(input: &[u8]) -> String {
 }
 
 /// Pure safe Rust FIPS 180-4 SHA-256 implementation for RFC 7636 PKCE S256 challenges.
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,

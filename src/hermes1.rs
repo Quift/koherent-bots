@@ -185,6 +185,9 @@ pub fn read_hermes1_cards_snapshot(hermes_db_path: &Path) -> Vec<HermesCardSumma
         .collect()
 }
 
+/// `(task id, status, case_id, ooda_doc_id, result)` row inspected by the archivist exit hook.
+type ExitRow = (String, String, Option<String>, Option<String>, Option<String>);
+
 impl Database {
     /// Checks whether `other_path` points to the exact same SQLite file as `self.conn`.
     fn is_unified_db_path(&self, other_path: &Path) -> bool {
@@ -681,29 +684,27 @@ impl Database {
                         report.gates_synced += 1;
                     }
                 }
-                "done" | "completed" => {
-                    if current.status != Status::Closed {
-                        let outcome = hresult
-                            .unwrap_or_else(|| format!("Completed by Hermes 1.0 ({hid})"));
-                        let hermes_actor =
-                            self.get_actor("hermes")?.unwrap_or_else(|| sys_actor.clone());
-                        let _ = self.close_case(&hermes_actor, &case_id, &outcome)?;
-                        let _ = self.send_notification(
-                            &hermes_actor,
-                            NewNotification {
-                                recipient_id: current.owner_id.clone(),
-                                urgency: "normal".to_string(),
-                                title: format!("Hermes 1.0 finished: {}", current.title),
-                                body: outcome,
-                                glyph: Some("\u{F012C}".to_string()),
-                                sticky: false,
-                                case_id: Some(case_id),
-                                action_kind: Some("open_panel".to_string()),
-                                replace_key: Some(format!("hermes-done:{hid}")),
-                            },
-                        )?;
-                        report.completed_synced += 1;
-                    }
+                "done" | "completed" if current.status != Status::Closed => {
+                    let outcome = hresult
+                        .unwrap_or_else(|| format!("Completed by Hermes 1.0 ({hid})"));
+                    let hermes_actor =
+                        self.get_actor("hermes")?.unwrap_or_else(|| sys_actor.clone());
+                    let _ = self.close_case(&hermes_actor, &case_id, &outcome)?;
+                    let _ = self.send_notification(
+                        &hermes_actor,
+                        NewNotification {
+                            recipient_id: current.owner_id.clone(),
+                            urgency: "normal".to_string(),
+                            title: format!("Hermes 1.0 finished: {}", current.title),
+                            body: outcome,
+                            glyph: Some("\u{F012C}".to_string()),
+                            sticky: false,
+                            case_id: Some(case_id),
+                            action_kind: Some("open_panel".to_string()),
+                            replace_key: Some(format!("hermes-done:{hid}")),
+                        },
+                    )?;
+                    report.completed_synced += 1;
                 }
                 _ => {}
             }
@@ -728,7 +729,7 @@ impl Database {
         let sys_actor = self.get_actor("system")?.unwrap_or_else(|| actor.clone());
 
         // Inspect either the specific exited task or all done/blocked tasks in unified `koherent.db`.
-        let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>)> =
+        let rows: Vec<ExitRow> =
             if let Some(tid) = task_id {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, status, case_id, ooda_doc_id, result FROM tasks WHERE id = ?1",

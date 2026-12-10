@@ -289,7 +289,7 @@ fn extract_wikilink_slug(text: &str, prefix: &str) -> Option<String> {
     let needle = format!("[[{prefix}");
     let start = text.find(&needle)? + needle.len();
     let tail = &text[start..];
-    let end = tail.find(|c| c == ']' || c == '|' || c == '#' || c == '\\')?;
+    let end = tail.find([']', '|', '#', '\\'])?;
     let slug = tail[..end].trim().trim_end_matches(".md");
     if slug.is_empty() {
         None
