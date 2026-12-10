@@ -145,7 +145,8 @@ BarWidget {
     for (var i = 0; i < parsed.gates.length; i++) {
       var gate = parsed.gates[i]
       seenGates[gate.id] = true
-      if (root.initialLoadComplete && !root.notifiedGates[gate.id] && parsed.notifications.length === 0) {
+      // Hermes-mirrored gates are announced by Hermes Desktop; don't double-notify.
+      if (root.initialLoadComplete && !root.notifiedGates[gate.id] && !gate.hermesId && parsed.notifications.length === 0) {
         root.sendGateNotification(gate)
       }
     }

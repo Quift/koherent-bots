@@ -186,7 +186,13 @@ pub fn read_hermes1_cards_snapshot(hermes_db_path: &Path) -> Vec<HermesCardSumma
 }
 
 /// `(task id, status, case_id, ooda_doc_id, result)` row inspected by the archivist exit hook.
-type ExitRow = (String, String, Option<String>, Option<String>, Option<String>);
+type ExitRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 impl Database {
     /// Checks whether `other_path` points to the exact same SQLite file as `self.conn`.
@@ -195,7 +201,10 @@ impl Database {
             return false;
         };
         let self_db = dir.join("koherent.db");
-        match (std::fs::canonicalize(&self_db), std::fs::canonicalize(other_path)) {
+        match (
+            std::fs::canonicalize(&self_db),
+            std::fs::canonicalize(other_path),
+        ) {
             (Ok(a), Ok(b)) => a == b,
             _ => self_db == other_path,
         }
@@ -433,21 +442,20 @@ impl Database {
     ) -> Result<()> {
         let epoch = Utc::now().timestamp();
 
-        let (koherent_case_id, hermes_task_id): (Option<String>, Option<String>) = if let Ok(c) =
-            self.get_case_unchecked(case_or_hermes_id)
-        {
-            (Some(c.id), c.hermes_task_id)
-        } else {
-            let found_koh: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT id FROM cases WHERE hermes_task_id = ?1 LIMIT 1",
-                    params![case_or_hermes_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            (found_koh, Some(case_or_hermes_id.to_string()))
-        };
+        let (koherent_case_id, hermes_task_id): (Option<String>, Option<String>) =
+            if let Ok(c) = self.get_case_unchecked(case_or_hermes_id) {
+                (Some(c.id), c.hermes_task_id)
+            } else {
+                let found_koh: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM cases WHERE hermes_task_id = ?1 LIMIT 1",
+                        params![case_or_hermes_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                (found_koh, Some(case_or_hermes_id.to_string()))
+            };
 
         if let Some(ref hid) = hermes_task_id {
             hconn.execute(
@@ -507,12 +515,8 @@ impl Database {
         )?;
         for c in pending_push {
             if c.hermes_task_id.is_none() && self.is_org_active(c.org_id.as_deref()) {
-                let _ = self.dispatch_case_to_hermes1(
-                    actor,
-                    &c.id,
-                    hermes_db_path,
-                    default_profile,
-                )?;
+                let _ =
+                    self.dispatch_case_to_hermes1(actor, &c.id, hermes_db_path, default_profile)?;
                 report.pushed_to_hermes += 1;
             }
         }
@@ -649,52 +653,77 @@ impl Database {
                         )?;
                     }
                 }
-                "blocked" | "review" | "failed" => {
+                // A card in `review` waits for its reviewer profile (e.g. critic),
+                // not for a human: no gate, no Approve button, no notification.
+                "review" => {
+                    let detail = format!("Granskas av reviewer i Hermes 1.0 ({hid})");
+                    if current.agent_state == AgentState::BlockedOnHuman {
+                        self.conn.execute(
+                            "UPDATE cases SET status = 'active', agent_state = 'running', gate_prompt = NULL,
+                                              status_detail = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![detail, ts, case_id],
+                        )?;
+                        self.conn.execute(
+                            "UPDATE notifications SET read_at = ?1 WHERE replace_key = ?2 AND read_at IS NULL",
+                            params![ts, format!("hermes-gate:{hid}")],
+                        )?;
+                    } else if current.status_detail != detail {
+                        self.conn.execute(
+                            "UPDATE cases SET agent_state = 'running', status_detail = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![detail, ts, case_id],
+                        )?;
+                    }
+                }
+                "blocked" | "failed" => {
                     if current.agent_state != AgentState::BlockedOnHuman {
                         let prompt = hcomment
                             .or(hresult.clone())
                             .or(herr)
                             .unwrap_or_else(|| format!("Hermes 1.0 card {hid} is {hstatus}"));
-                        let hermes_actor =
-                            self.get_actor("hermes")?.unwrap_or_else(|| sys_actor.clone());
+                        let hermes_actor = self
+                            .get_actor("hermes")?
+                            .unwrap_or_else(|| sys_actor.clone());
                         let _ = self.open_human_gate(
                             &hermes_actor,
                             &case_id,
                             &prompt,
                             Some(&current.owner_id),
                         )?;
-                        let _ = self.send_notification(
+                        // Panel-only (low urgency, pre-acked => no Omarchy popup, no ntfy):
+                        // Hermes Desktop already notifies kanban blocked/failed events, so a
+                        // second popup here was a duplicate. The gate stays in the Tasks panel
+                        // (Hermes 1 view, `r` to reply).
+                        let (gate_notif, _) = self.send_notification(
                             &hermes_actor,
                             NewNotification {
                                 recipient_id: current.owner_id.clone(),
-                                urgency: if hstatus == "review" {
-                                    "normal".to_string()
-                                } else {
-                                    "critical".to_string()
-                                },
+                                urgency: "low".to_string(),
                                 title: format!("Hermes 1.0 ({hstatus}): {}", current.title),
                                 body: prompt,
                                 glyph: Some("\u{F0028}".to_string()),
-                                sticky: true,
+                                sticky: false,
                                 case_id: Some(case_id.clone()),
-                                action_kind: Some("approve_gate".to_string()),
+                                action_kind: Some("open_panel".to_string()),
                                 replace_key: Some(format!("hermes-gate:{hid}")),
                             },
                         )?;
+                        self.ack_notification_desktop(&gate_notif.id)?;
                         report.gates_synced += 1;
                     }
                 }
                 "done" | "completed" if current.status != Status::Closed => {
-                    let outcome = hresult
-                        .unwrap_or_else(|| format!("Completed by Hermes 1.0 ({hid})"));
-                    let hermes_actor =
-                        self.get_actor("hermes")?.unwrap_or_else(|| sys_actor.clone());
+                    let outcome =
+                        hresult.unwrap_or_else(|| format!("Completed by Hermes 1.0 ({hid})"));
+                    let hermes_actor = self
+                        .get_actor("hermes")?
+                        .unwrap_or_else(|| sys_actor.clone());
                     let _ = self.close_case(&hermes_actor, &case_id, &outcome)?;
-                    let _ = self.send_notification(
+                    // Panel-only: Hermes Desktop already notifies `completed`.
+                    let (done_notif, _) = self.send_notification(
                         &hermes_actor,
                         NewNotification {
                             recipient_id: current.owner_id.clone(),
-                            urgency: "normal".to_string(),
+                            urgency: "low".to_string(),
                             title: format!("Hermes 1.0 finished: {}", current.title),
                             body: outcome,
                             glyph: Some("\u{F012C}".to_string()),
@@ -703,6 +732,12 @@ impl Database {
                             action_kind: Some("open_panel".to_string()),
                             replace_key: Some(format!("hermes-done:{hid}")),
                         },
+                    )?;
+                    self.ack_notification_desktop(&done_notif.id)?;
+                    // A finished card has nothing left to decide: retire its gate alert.
+                    self.conn.execute(
+                        "UPDATE notifications SET read_at = ?1 WHERE replace_key = ?2 AND read_at IS NULL",
+                        params![ts, format!("hermes-gate:{hid}")],
                     )?;
                     report.completed_synced += 1;
                 }
@@ -729,24 +764,23 @@ impl Database {
         let sys_actor = self.get_actor("system")?.unwrap_or_else(|| actor.clone());
 
         // Inspect either the specific exited task or all done/blocked tasks in unified `koherent.db`.
-        let rows: Vec<ExitRow> =
-            if let Some(tid) = task_id {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, status, case_id, ooda_doc_id, result FROM tasks WHERE id = ?1",
-                )?;
-                stmt.query_map(params![tid], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                let mut stmt = self.conn.prepare(
+        let rows: Vec<ExitRow> = if let Some(tid) = task_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, status, case_id, ooda_doc_id, result FROM tasks WHERE id = ?1",
+            )?;
+            stmt.query_map(params![tid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
                     "SELECT id, status, case_id, ooda_doc_id, result FROM tasks WHERE status IN ('done', 'completed')",
                 )?;
-                stmt.query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-            };
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
 
         for (tid, status, case_id, ooda_doc_id, result) in rows {
             rep.tasks_inspected += 1;

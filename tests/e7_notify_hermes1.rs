@@ -181,7 +181,9 @@ fn hermes1_two_way_kanban_sync_dispatch_structured_wait_reply_and_done() {
     assert_eq!(mirrored.agent_state, AgentState::Running);
     assert_eq!(mirrored.assignee_id, "hermes");
 
-    // Dispatched card opened a human gate AND fired a critical sticky notification!
+    // Dispatched card opened a human gate; the notification is panel-only
+    // (already marked desktop-delivered, so the bar never pops a duplicate of
+    // Hermes Desktop's own kanban `blocked` notification).
     let gated = db.get_case(&pe, &case.id).unwrap();
     assert_eq!(gated.status, Status::Blocked);
     assert_eq!(gated.agent_state, AgentState::BlockedOnHuman);
@@ -190,7 +192,16 @@ fn hermes1_two_way_kanban_sync_dispatch_structured_wait_reply_and_done() {
         Some("Use 2015 Seven Principles edition or 1999 hardcover?")
     );
     let notifs = db.list_unread_notifications(&pe).unwrap();
-    assert!(notifs.iter().any(|n| n.sticky && n.urgency == "critical"));
+    let gate_notif = notifs
+        .iter()
+        .find(|n| n.replace_key.as_deref() == Some(&format!("hermes-gate:{hid}")))
+        .expect("gate stays visible in the Tasks panel");
+    assert!(
+        gate_notif.delivered_desktop_at.is_some(),
+        "no Omarchy popup"
+    );
+    assert!(!gate_notif.sticky);
+    assert_ne!(gate_notif.action_kind.as_deref(), Some("approve_gate"));
 
     // 4. Human replies inline from Omarchy `Tasks` panel -> unblocks Hermes 1.0 card back to `ready`!
     db.reply_and_unblock_hermes1(&pe, &case.id, "Use the 2015 edition", &hermes_db_path)
@@ -207,6 +218,24 @@ fn hermes1_two_way_kanban_sync_dispatch_structured_wait_reply_and_done() {
     assert_eq!(unblocked.status, Status::Active);
     assert_eq!(unblocked.agent_state, AgentState::Queued);
 
+    // 4b. Worker hands off to its reviewer (`review`): that waits for critic,
+    //     not for a human -> no gate, no new notification at all.
+    hconn
+        .execute(
+            "UPDATE tasks SET status = 'review' WHERE id = ?1",
+            params![hid],
+        )
+        .unwrap();
+    let before = db.list_unread_notifications(&pe).unwrap().len();
+    let report_review = db
+        .sync_with_hermes1(&pe, &hermes_db_path, "default")
+        .unwrap();
+    assert_eq!(report_review.gates_synced, 0);
+    let in_review = db.get_case(&pe, &case.id).unwrap();
+    assert_ne!(in_review.agent_state, AgentState::BlockedOnHuman);
+    assert!(in_review.gate_prompt.is_none());
+    assert_eq!(db.list_unread_notifications(&pe).unwrap().len(), before);
+
     // 5. Hermes 1.0 finishes the card (`status = 'done'`) -> sync closes Koherent case & notifies owner!
     hconn
         .execute(
@@ -220,6 +249,23 @@ fn hermes1_two_way_kanban_sync_dispatch_structured_wait_reply_and_done() {
     assert_eq!(report2.completed_synced, 1);
     let closed = db.get_case(&pe, &case.id).unwrap();
     assert_eq!(closed.status, Status::Closed);
+    let done_notif = db
+        .list_unread_notifications(&pe)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.replace_key.as_deref() == Some(&format!("hermes-done:{hid}")))
+        .expect("completion listed in the Tasks panel");
+    assert!(
+        done_notif.delivered_desktop_at.is_some(),
+        "Hermes Desktop owns the popup"
+    );
+    assert!(
+        !db.list_unread_notifications(&pe)
+            .unwrap()
+            .iter()
+            .any(|n| n.replace_key.as_deref() == Some(&format!("hermes-gate:{hid}"))),
+        "a done card leaves no stale gate alert behind"
+    );
 
     // Snapshot reader returns live cards for the bar panel
     let snap = read_hermes1_cards_snapshot(&hermes_db_path);
