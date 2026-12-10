@@ -524,8 +524,12 @@ impl Database {
                 |r| r.get(0),
             )
             .optional()?;
+        let is_git_doc = Path::new(&doc.file_path)
+            .ancestors()
+            .any(|a| a.join(".git").exists());
+        let gate_line = if is_git_doc { "Gate: required" } else { "Gate: none" };
         let card_body = format!(
-            "Reviews: critic\nOODA Document ID: `{}`\nFile Path: `{}`\nReason: {}\n\nAfter updating the file on disk, run `koherent --actor hermes doc verify {}`.",
+            "Reviews: critic\n{gate_line}\nOODA Document ID: `{}`\nFile Path: `{}`\nReason: {}\n\nAfter updating the file on disk, run `koherent --actor hermes doc verify {}`.",
             doc.id, doc.file_path, reason, doc.id
         );
         if let Some(hid) = existing_hermes {

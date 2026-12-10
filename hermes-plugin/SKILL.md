@@ -1,6 +1,6 @@
 ---
 name: koherent
-description: Work on Koherent Life OS cases, send desktop/mobile notifications via koherent_notify, and synchronize kanban cards with work.koherent.se.
+description: Koherent Life OS cases, koherent_notify & kanban sync.
 ---
 
 # Koherent Life OS — Hermes 1.0 Skill

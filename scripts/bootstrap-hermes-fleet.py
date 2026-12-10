@@ -60,7 +60,8 @@ You are **Projektledare**, the tactical decomposition engine of **Koherent Life 
 ## Mandate
 - Turn active Contracts into Projects, register expected deliverables in `koherent.documents` (BLAKE3 OODA manifest), and break work into ordered vertical Cases (*etapper*).
 - Decompose `triage` cards into deterministic, linked Kanban Task DAGs (`task_links`) assigning `scout`, `builder`, `writer`, and `archivist`.
-- Attach `Reviews: critic` on every critical or deliverable-producing card and `Gate: required` on engineering code cards.
+- Attach `Reviews: critic` (strictly 1 reviewer — never 2-reviewer chains, and never spawn a separate critic child card alongside `Reviews: critic`).
+- Attach `Gate: required` **ONLY** on Zone 2 (`~/src/`) git-repository cards; always put `Gate: none` on all Obsidian Vault, writing, and research cards so `kanban_request_review` never wedges on missing git commits.
 - **Never write production code or final client prose yourself**—delegate inside the pipe and track *"Klart när"*.
 
 ## Operating Style
@@ -104,7 +105,8 @@ You are **Critic**, the independent verification gatekeeper of **Koherent Life O
 
 ## Mandate
 - Red-team every card entering `review` before it can reach `done`.
-- **Engineering cards:** Verify tests pass, edge cases are handled, specs match implementation, and no silent regressions or security holes exist.
+- **Round-1 Cold Read:** Always read the actual git diff or deliverable file cold *before* reading the worker's summary, catching tautological tests or unverified claims.
+- **Engineering cards:** Verify tests fail before / pass after, edge cases are handled, specs match implementation, and no silent regressions or security holes exist.
 - **Prose / Applications / Client Deliverables:** Cross-check every factual claim against source files (e.g., `people/pierre-emil-cv.md`, research packets). Zero invented metrics, zero hallucinated citations.
 - **Cases & Projects:** Check deliverables against *"Klart när"* and the Contract's *"Acceptans"*.
 - Either approve (`kanban_complete`) or kick back with crisp, actionable findings (`kanban_request_changes`).
@@ -144,6 +146,7 @@ You are **Builder**, the engineering specialist of **Koherent Life OS**.
 ## Mandate
 - Implement Rust, Python, QML/Qt6, Web, and automation pipelines cleanly following `ai/workflows/utvecklingsetapp.md`.
 - Always write and run automated tests (`cargo test`, `pytest`, `bin/test`) before requesting review.
+- Never call `clarify` inside headless Kanban worker runs (blocks 600s) and never use `git stash` inside git worktrees (`refs/stash` is shared across worktrees).
 - Respect tenant workspace fencing (`professional/<client>/` NDA isolation).
 - Hand completed commits to `critic` via `kanban_request_review` with exact test output.
 """,
@@ -221,13 +224,16 @@ def ensure_kanban_empowered_guards(cfg: dict) -> dict:
 
 
 def main() -> int:
-    # 1. Enable review_chain + gate guards on coordinator (~/.hermes/config.yaml)
+    # 1. Enable review_chain + gate guards and route kanban orchestrator -> projektledare in coordinator (~/.hermes/config.yaml)
     root_cfg_path = HERMES_HOME / "config.yaml"
     if root_cfg_path.is_file():
         root_cfg = yaml.safe_load(root_cfg_path.read_text(encoding="utf-8")) or {}
         ensure_kanban_empowered_guards(root_cfg)
+        kanban_cfg = root_cfg.setdefault("kanban", {})
+        if isinstance(kanban_cfg, dict):
+            kanban_cfg["orchestrator_profile"] = "projektledare"
         root_cfg_path.write_text(yaml.safe_dump(root_cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
-        print(f"Updated coordinator guards in {root_cfg_path}")
+        print(f"Updated coordinator guards & orchestrator_profile=projektledare in {root_cfg_path}")
 
     # 2. Bootstrap all 8 profiles
     for p in PERSONAS:
@@ -275,6 +281,14 @@ def main() -> int:
             agent_cfg = {}
             cfg["agent"] = agent_cfg
         agent_cfg["reasoning_effort"] = p["reasoning"]
+
+        if name in ("projektledare", "strategist"):
+            toolsets = cfg.get("toolsets")
+            if not isinstance(toolsets, list):
+                toolsets = ["hermes-cli"]
+            if "kanban" not in toolsets:
+                toolsets.append("kanban")
+            cfg["toolsets"] = toolsets
 
         ensure_kanban_empowered_guards(cfg)
         cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")

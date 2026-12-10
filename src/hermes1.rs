@@ -294,8 +294,16 @@ impl Database {
             } else {
                 ""
             };
+            let is_git_ws = ws_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).join(".git").exists());
+            let gate_line = if is_git_ws {
+                "Gate: required\n"
+            } else {
+                "Gate: none\n"
+            };
             let mut full_body = format!(
-                "{review_line}Koherent Case ID: `{}`\nOwner: @{}\n\n{}",
+                "{review_line}{gate_line}Koherent Case ID: `{}`\nOwner: @{}\n\n{}",
                 case.id, case.owner_id, case.body_md
             );
             if !checklist.is_empty() {

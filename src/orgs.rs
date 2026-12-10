@@ -357,7 +357,7 @@ impl Database {
             );
             let epoch = Utc::now().timestamp();
             let body = format!(
-                "Reviews: strategist -> critic\nTenant: `{slug}`\nWorkspace: `{}`\n\n## Onboarding Brief — Strategic Cadence as a Service\n\n1. **`scout`**: Harvest `{raw_slug}`'s public website, positioning, team/offer footprint, and any kickoff notes in `{}/deliverables/` into a clean fact packet.\n2. **`strategist`**: Score initial `F1–F9` structural symmetry across `{}/pillars/`, identify missing feedback loops or unowned bottlenecks, and draft **10 high-leverage diagnostic questions** for Pierre-Emil's executive kickoff session.\n3. **`critic`**: Verify zero fabricated facts before marking complete.",
+                "Reviews: critic\nGate: none\nTenant: `{slug}`\nWorkspace: `{}`\n\n## Onboarding Brief — Strategic Cadence as a Service\n\n1. **`scout`**: Harvest `{raw_slug}`'s public website, positioning, team/offer footprint, and any kickoff notes in `{}/deliverables/` into a clean fact packet.\n2. **`strategist`**: Score initial `F1–F9` structural symmetry across `{}/pillars/`, identify missing feedback loops or unowned bottlenecks, and draft **10 high-leverage diagnostic questions** for Pierre-Emil's executive kickoff session.\n3. **`critic`**: Verify zero fabricated facts before marking complete.",
                 client_root.display(),
                 client_root.display(),
                 client_root.display()
