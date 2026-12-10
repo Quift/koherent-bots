@@ -14,7 +14,9 @@ Restart=always
 RestartSec=3
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/koherent /home/pierre-emil /mnt/zyxel-nas
+# Leading "-" = ignore if missing: without it systemd refuses to start (226/NAMESPACE)
+# whenever the NAS share is not mounted yet.
+ReadWritePaths=/var/lib/koherent /home/pierre-emil -/mnt/zyxel-nas
 
 [Install]
 WantedBy=multi-user.target
