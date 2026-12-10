@@ -1257,3 +1257,367 @@ fn cli_queue_rank_depend_schedule_roundtrip() {
     let (ok, out, _) = run(&["summary"]);
     assert!(ok && out.contains("Kö arbete"), "{out}");
 }
+
+// ---------------------------------------------------------------------------
+// 9. Review fixes: project rank per lane, closed projects, visibility
+// ---------------------------------------------------------------------------
+
+fn item<'a>(rep: &'a koherent::queue::QueueReport, id: &str) -> &'a koherent::queue::QueueItem {
+    rep.items
+        .iter()
+        .find(|i| i.id == id)
+        .unwrap_or_else(|| panic!("{id} not in queue"))
+}
+
+/// Contract §2.1/§2.2: project ranks are numbered per lane, so a case only gets the project's
+/// rank when it sits in the project's own lane. A case in the other lane keeps its own lane
+/// and sorts as if the project were unranked.
+#[test]
+fn project_rank_counts_only_for_cases_in_the_projects_lane() {
+    let f = fixture();
+    let now = noon(2026, 12, 10);
+    // Project in `liv` (famille) ranked #1, project in `arbete` (koherent) ranked #1.
+    f.project("p-liv", Some("famille"), "active");
+    f.project("p-arb", Some("koherent"), "active");
+    f.project("p-noorg", None, "active");
+    f.set("UPDATE projects SET rank = 1 WHERE id = ?1", "p-liv");
+    f.set("UPDATE projects SET rank = 1 WHERE id = ?1", "p-arb");
+    f.set("UPDATE projects SET rank = 1 WHERE id = ?1", "p-noorg");
+
+    // The repro from the review: an arbete case inside the ranked liv project.
+    f.case(
+        "arb-in-liv",
+        Some("p-liv"),
+        Some("koherent"),
+        "low",
+        "2026-12-09",
+    );
+    // A liv case inside the ranked arbete project.
+    f.case(
+        "liv-in-arb",
+        Some("p-arb"),
+        Some("famille"),
+        "low",
+        "2026-12-09",
+    );
+    // Same-lane members keep the rank.
+    f.case(
+        "liv-in-liv",
+        Some("p-liv"),
+        Some("famille"),
+        "low",
+        "2026-12-09",
+    );
+    f.case(
+        "arb-in-arb",
+        Some("p-arb"),
+        Some("koherent"),
+        "low",
+        "2026-12-09",
+    );
+    // A case without its own org inherits the project's lane, so the rank counts.
+    f.case("noorg-in-liv", Some("p-liv"), None, "low", "2026-12-09");
+    // A liv case in a project that has no org (lane arbete) is in the other lane.
+    f.case(
+        "liv-in-noorg",
+        Some("p-noorg"),
+        Some("famille"),
+        "low",
+        "2026-12-09",
+    );
+    // Loose cases that must outrank the other-lane members (medium > low, no project rank).
+    f.case("arb-loose", None, Some("koherent"), "medium", "2026-12-09");
+    f.case("liv-loose", None, Some("famille"), "medium", "2026-12-09");
+
+    let rep = f.db.queue_at(&f.pe, &ALL, now).unwrap();
+    // The case keeps its own lane; only the project rank is dropped.
+    assert_eq!(item(&rep, "arb-in-liv").lane, Lane::Arbete);
+    assert_eq!(item(&rep, "arb-in-liv").project_rank, None);
+    assert_eq!(item(&rep, "liv-in-arb").lane, Lane::Liv);
+    assert_eq!(item(&rep, "liv-in-arb").project_rank, None);
+    assert_eq!(item(&rep, "liv-in-noorg").lane, Lane::Liv);
+    assert_eq!(item(&rep, "liv-in-noorg").project_rank, None);
+    assert_eq!(item(&rep, "liv-in-liv").project_rank, Some(1));
+    assert_eq!(item(&rep, "arb-in-arb").project_rank, Some(1));
+    assert_eq!(item(&rep, "noorg-in-liv").lane, Lane::Liv);
+    assert_eq!(item(&rep, "noorg-in-liv").project_rank, Some(1));
+
+    let lane = |l: Lane| {
+        f.ids(
+            &QueueFilter {
+                lane: Some(l),
+                ..QueueFilter::default()
+            },
+            now,
+        )
+    };
+    // arbete: the ranked arbete project first, the loose case next, the foreign-project case
+    // (priority low, no effective project rank) after it.
+    assert_eq!(
+        lane(Lane::Arbete),
+        vec!["arb-in-arb", "arb-loose", "arb-in-liv"]
+    );
+    // liv: ranked liv-project members first (created_at/id order inside the same rank), then
+    // loose, then cases from foreign-lane or other-lane-org projects.
+    assert_eq!(
+        lane(Lane::Liv),
+        vec![
+            "liv-in-liv",
+            "noorg-in-liv",
+            "liv-loose",
+            "liv-in-arb",
+            "liv-in-noorg"
+        ]
+    );
+}
+
+#[test]
+fn effective_project_rank_is_a_pure_rule() {
+    use koherent::queue::effective_project_rank as e;
+    for st in ["active", "waiting", "blocked"] {
+        assert_eq!(e(Some(2), Some(st), Lane::Liv, Lane::Liv), Some(2), "{st}");
+        assert_eq!(e(Some(2), Some(st), Lane::Liv, Lane::Arbete), None, "{st}");
+    }
+    for st in ["closed", "parked", "archived", ""] {
+        assert_eq!(
+            e(Some(2), Some(st), Lane::Arbete, Lane::Arbete),
+            None,
+            "{st}"
+        );
+    }
+    assert_eq!(e(Some(2), None, Lane::Arbete, Lane::Arbete), None);
+    assert_eq!(e(None, Some("active"), Lane::Arbete, Lane::Arbete), None);
+}
+
+/// Contract §2.3: only active/waiting/blocked projects give a rank. A closed or parked project
+/// that still carries an old rank value must not push its cases to the top.
+#[test]
+fn closed_and_parked_projects_give_no_rank() {
+    let f = fixture();
+    let now = noon(2026, 12, 10);
+    for (id, status, rank) in [
+        ("p-closed", "closed", 1),
+        ("p-parked", "parked", 2),
+        ("p-active", "active", 3),
+        ("p-waiting", "waiting", 4),
+        ("p-blocked", "blocked", 5),
+    ] {
+        f.project(id, Some("koherent"), status);
+        f.sql
+            .execute(
+                "UPDATE projects SET rank = ?1 WHERE id = ?2",
+                params![rank, id],
+            )
+            .unwrap();
+        f.case(
+            &format!("c-{id}"),
+            Some(id),
+            Some("koherent"),
+            "medium",
+            "2026-12-01",
+        );
+    }
+    f.case(
+        "loose-critical",
+        None,
+        Some("koherent"),
+        "critical",
+        "2026-12-01",
+    );
+
+    let rep = f.db.queue_at(&f.pe, &ALL, now).unwrap();
+    assert_eq!(item(&rep, "c-p-closed").project_rank, None);
+    assert_eq!(item(&rep, "c-p-parked").project_rank, None);
+    assert_eq!(item(&rep, "c-p-active").project_rank, Some(3));
+    assert_eq!(item(&rep, "c-p-waiting").project_rank, Some(4));
+    assert_eq!(item(&rep, "c-p-blocked").project_rank, Some(5));
+    // Order: live ranks first, then the unranked (loose-critical before the medium cases that
+    // belong to the closed/parked projects, which fall back to priority/created_at/id).
+    assert_eq!(
+        f.ids(&QueueFilter::default(), now),
+        vec![
+            "c-p-active",
+            "c-p-waiting",
+            "c-p-blocked",
+            "loose-critical",
+            "c-p-closed",
+            "c-p-parked",
+        ]
+    );
+}
+
+/// The queue only shows what the viewer may see (`can_view_in_org`), and `counts` must not leak
+/// the hidden cases either. Kills a `derive_queue_items` that skips the visibility check.
+#[test]
+fn queue_and_counts_hide_what_the_viewer_may_not_see() {
+    let f = fixture();
+    let now = noon(2026, 12, 10);
+    let solveig = f.db.get_actor("solveig").unwrap().unwrap();
+    // Seeded orgs: `koherent` = [pierre-emil] only, `solveig` = [solveig] only,
+    // `famille` = both.
+    f.case(
+        "shared-visible",
+        None,
+        Some("koherent"),
+        "medium",
+        "2026-12-01",
+    );
+    f.case(
+        "famille-shared",
+        None,
+        Some("famille"),
+        "medium",
+        "2026-12-01",
+    );
+    // Private case owned and assigned to Solveig, in an org Pierre-Emil belongs to.
+    f.case(
+        "solveig-private",
+        None,
+        Some("famille"),
+        "high",
+        "2026-12-01",
+    );
+    f.sql
+        .execute(
+            "UPDATE cases SET visibility = 'private', owner_id = 'solveig', assignee_id = 'solveig'
+             WHERE id = 'solveig-private'",
+            [],
+        )
+        .unwrap();
+    // Shared case in an org Pierre-Emil is not a member of.
+    f.case("solveig-org", None, Some("solveig"), "high", "2026-12-01");
+    f.case(
+        "solveig-org-dep",
+        None,
+        Some("solveig"),
+        "high",
+        "2026-12-01",
+    );
+    f.set(
+        "UPDATE cases SET waiting_on = 'anna' WHERE id = ?1",
+        "solveig-org-dep",
+    );
+    // Pierre-Emil's own private case, hidden from Solveig.
+    f.case("pe-private", None, Some("famille"), "high", "2026-12-01");
+    f.set(
+        "UPDATE cases SET visibility = 'private' WHERE id = ?1",
+        "pe-private",
+    );
+    // Case in koherent (Solveig is no member), also private-owned by Pierre-Emil.
+    f.case(
+        "pe-private-koherent",
+        None,
+        Some("koherent"),
+        "high",
+        "2026-12-01",
+    );
+    f.set(
+        "UPDATE cases SET visibility = 'private' WHERE id = ?1",
+        "pe-private-koherent",
+    );
+
+    let ids_for =
+        |viewer: &koherent::models::Actor| -> (Vec<String>, koherent::queue::QueueReport) {
+            let rep = f.db.queue_at(viewer, &ALL, now).unwrap();
+            let mut ids: Vec<String> = rep.items.iter().map(|i| i.id.clone()).collect();
+            ids.sort();
+            (ids, rep)
+        };
+
+    let (pe_ids, pe_rep) = ids_for(&f.pe);
+    assert_eq!(
+        pe_ids,
+        vec![
+            "famille-shared",
+            "pe-private",
+            "pe-private-koherent",
+            "shared-visible"
+        ],
+        "private case of another human and cases in foreign orgs must be hidden"
+    );
+    assert_eq!(pe_rep.counts["total"].redo, 4);
+    assert_eq!(
+        pe_rep.counts["total"].beroende, 0,
+        "hidden dependent case is not counted"
+    );
+    assert_eq!(pe_rep.counts["total"].total(), 4);
+    assert_eq!(pe_rep.counts["arbete"].redo, 2);
+    assert_eq!(pe_rep.counts["liv"].redo, 2);
+    // --state redo (the default) and --lane do not bring them back either.
+    assert!(
+        !f.ids(&QueueFilter::default(), now)
+            .contains(&"solveig-private".to_string())
+    );
+
+    let (sv_ids, sv_rep) = ids_for(&solveig);
+    assert_eq!(
+        sv_ids,
+        vec![
+            "famille-shared",
+            "solveig-org",
+            "solveig-org-dep",
+            "solveig-private"
+        ],
+        "Solveig must not see koherent cases or Pierre-Emil's private case"
+    );
+    assert_eq!(sv_rep.counts["total"].total(), 4);
+    assert_eq!(sv_rep.counts["total"].beroende, 1);
+
+    // Agents' claim list and the summary lanes use the same derivation.
+    let (lanes, items) = f.db.lane_summaries_at(&f.pe, now).unwrap();
+    assert!(items.iter().all(|i| !i.id.starts_with("solveig-")));
+    assert_eq!(lanes.iter().map(|l| l.ready_count).sum::<usize>(), 4);
+}
+
+#[test]
+fn rank_outcome_names_the_project_for_cases_in_one() {
+    let f = fixture();
+    f.project("p", Some("koherent"), "active");
+    f.case("in-p", Some("p"), Some("koherent"), "medium", "2026-12-01");
+    f.case("loose", None, Some("koherent"), "medium", "2026-12-01");
+    let out = f.db.rank_case(&f.pe, "in-p", 1).unwrap();
+    assert_eq!(out.project_id.as_deref(), Some("p"));
+    assert_eq!(out.lane, Lane::Arbete);
+    let out = f.db.rank_case(&f.pe, "loose", 1).unwrap();
+    assert_eq!(out.project_id, None);
+    let out = f.db.rank_project(&f.pe, "p", 1).unwrap();
+    assert_eq!(out.project_id, None);
+}
+
+#[test]
+fn cli_rank_case_text_says_project_for_cases_inside_a_project() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("koherent.db");
+    drop(Database::open(&db_path).unwrap());
+    {
+        let c = Connection::open(&db_path).unwrap();
+        c.execute_batch(
+            "INSERT INTO projects (id, title, status, owner_id, org_id, created_at, updated_at)
+               VALUES ('proj-x', 'proj-x', 'active', 'pierre-emil', 'koherent', '2026-12-01', '2026-12-01');
+             INSERT INTO cases (id, project_id, title, status, priority, owner_id, assignee_id, org_id, created_at, updated_at)
+               VALUES ('in-proj', 'proj-x', 'in-proj', 'active', 'medium', 'pierre-emil', 'pierre-emil', 'koherent', '2026-12-01', '2026-12-01'),
+                      ('no-proj', NULL, 'no-proj', 'active', 'medium', 'pierre-emil', 'pierre-emil', 'koherent', '2026-12-01', '2026-12-01');",
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_koherent"))
+            .arg("--db")
+            .arg(&db_path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let a = run(&["rank", "case", "in-proj", "1"]);
+    assert!(a.contains("in project proj-x"), "{a}");
+    let b = run(&["rank", "case", "no-proj", "1"]);
+    assert!(b.contains("in arbete"), "{b}");
+    let c = run(&["rank", "project", "proj-x", "1"]);
+    assert!(c.contains("in arbete"), "{c}");
+}

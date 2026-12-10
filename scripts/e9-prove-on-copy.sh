@@ -54,6 +54,46 @@ K --json queue --state alla > "$WORK/q3.json"; summ < "$WORK/q3.json"
 echo "  koherent queue --lane arbete --limit 3:"; K queue --lane arbete --limit 3 | sed -n '2,5p' | sed 's/^/  /'
 echo "  events: $(sqlite3 "$COPY" "select group_concat(event_kind||'='||n, ' ') from (select event_kind, count(*) n from events where event_kind in ('case.ranked','project.ranked','case.dependency_added','case.dependency_removed','case.scheduled') group by 1)")"
 
+echo "## 3b. project rank counts per lane and only for open projects (contract 2.2/2.3)"
+# lane of a bucket: personal -> liv, anything else (professional, no org) -> arbete
+LANE_SQL="CASE WHEN COALESCE(co.bucket, po.bucket) = 'personal' THEN 'liv' ELSE 'arbete' END"
+PLANE_SQL="CASE WHEN po.bucket = 'personal' THEN 'liv' ELSE 'arbete' END"
+JOINS="FROM cases c JOIN projects p ON p.id = c.project_id LEFT JOIN orgs co ON co.id = c.org_id LEFT JOIN orgs po ON po.id = p.org_id WHERE c.status IN ('active','waiting','blocked')"
+sqlite3 "$COPY" "SELECT c.id FROM cases c JOIN projects p ON p.id = c.project_id LEFT JOIN orgs co ON co.id = c.org_id LEFT JOIN orgs po ON po.id = p.org_id WHERE c.status IN ('active','waiting','blocked') AND $LANE_SQL <> $PLANE_SQL" | sort > "$WORK/cross.txt"
+sqlite3 "$COPY" "SELECT c.id FROM cases c JOIN projects p ON p.id = c.project_id WHERE c.status IN ('active','waiting','blocked') AND p.status NOT IN ('active','waiting','blocked')" | sort > "$WORK/closedproj.txt"
+echo "  open cases whose project sits in the other lane: $(wc -l < "$WORK/cross.txt") in $(sqlite3 "$COPY" "SELECT count(DISTINCT p.id) $JOINS AND $LANE_SQL <> $PLANE_SQL") projects"
+echo "  open cases in closed/parked projects: $(wc -l < "$WORK/closedproj.txt")"
+# the review repro: rank a project in one lane that has open cases in the other lane
+XP=$(sqlite3 "$COPY" "SELECT p.id $JOINS AND p.status IN ('active','waiting','blocked') AND $LANE_SQL <> $PLANE_SQL ORDER BY p.id LIMIT 1")
+XL=$(sqlite3 "$COPY" "SELECT $PLANE_SQL FROM projects p LEFT JOIN orgs po ON po.id = p.org_id WHERE p.id = '$XP'")
+# a closed project gets a stale rank value directly in SQL (the CLI refuses to rank closed projects)
+CP=$(sqlite3 "$COPY" "SELECT p.id FROM projects p WHERE p.status NOT IN ('active','waiting','blocked') AND EXISTS (SELECT 1 FROM cases c WHERE c.project_id = p.id AND c.status IN ('active','waiting','blocked')) ORDER BY p.id LIMIT 1")
+sqlite3 "$COPY" "UPDATE projects SET rank = 1 WHERE id = '$CP'"
+K rank project "$XP" 1 | sed 's/^/  /'
+echo "  ranked project $XP (lane $XL, rank 1); stale rank 1 put on closed/parked project $CP"
+K --json queue --state alla > "$WORK/q3b.json"
+python3 - "$WORK/q3b.json" "$WORK/cross.txt" "$WORK/closedproj.txt" "$XP" "$CP" "$XL" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))["items"]
+cross = set(open(sys.argv[2]).read().split()); closed = set(open(sys.argv[3]).read().split())
+xp, cp, xl = sys.argv[4:7]
+by = {i["id"]: i for i in d}
+leak_cross = [i for i in cross if i in by and by[i]["project_rank"] is not None]
+leak_closed = [i for i in closed if i in by and by[i]["project_rank"] is not None]
+own = [i for i in d if i["project_id"] == xp and i["lane"] == xl]
+other = [i for i in d if i["project_id"] == xp and i["lane"] != xl]
+print(f"  cross-lane cases with a project rank: {len(leak_cross)} (must be 0)")
+print(f"  closed/parked-project cases with a project rank: {len(leak_closed)} (must be 0)")
+print(f"  project {xp}: {len(own)} case(s) in its own lane get project_rank={sorted({i['project_rank'] for i in own})}, {len(other)} case(s) in the other lane get {sorted({str(i['project_rank']) for i in other})}")
+firsts = {l: next((i for i in d if i["lane"] == l and i["state"] == "redo"), None) for l in ("arbete", "liv")}
+bad = [l for l, i in firsts.items() if i and i["project_id"] == xp and i["lane"] != xl]
+print("  #1 of each lane is not a foreign-lane case of the ranked project:", "ok" if not bad else f"FAIL {bad}")
+sys.exit(1 if leak_cross or leak_closed or bad else 0)
+PY
+echo "  restoring: dropping the 3b rank/stale value so section 4 matches the earlier counts"
+sqlite3 "$COPY" "UPDATE projects SET rank = NULL WHERE id = '$CP'"
+K --json queue --state alla > /dev/null
+
 echo "## 4. import-vault on the copy keeps the CLI values"
 K --json import-vault > "$WORK/imp.json"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("  cases_imported=%d warnings=%d" % (d["cases_imported"], len(d["warnings"])))' "$WORK/imp.json"

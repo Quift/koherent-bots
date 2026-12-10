@@ -207,6 +207,10 @@ pub struct RankOutcome {
     pub entity: String,
     pub id: String,
     pub lane: Lane,
+    /// For `case`: the project the case is ranked inside (`None` = ranked among the lane's
+    /// cases without a project). Always `None` for `project`.
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub from: Option<i64>,
     pub to: i64,
     pub changed: bool,
@@ -300,6 +304,28 @@ pub fn derive_state(
     (state, flags)
 }
 
+/// Statuses of a project that give its rank any effect (contract §2.3).
+pub const RANKING_PROJECT_STATUSES: [&str; 3] = ["active", "waiting", "blocked"];
+
+/// The project rank that counts for one case (contract §2.1–§2.3): only a project that is
+/// still open (`active`/`waiting`/`blocked`) ranks, and only for cases in the project's own
+/// lane. A case that sits in the other lane keeps its own lane and sorts as if the project
+/// had no rank (`None` = last). Project ranks are numbered per lane, so a rank from the
+/// other lane would compare unrelated numbers.
+pub fn effective_project_rank(
+    project_rank: Option<i64>,
+    project_status: Option<&str>,
+    project_lane: Lane,
+    case_lane: Lane,
+) -> Option<i64> {
+    let open = project_status.is_some_and(|s| RANKING_PROJECT_STATUSES.contains(&s));
+    if open && project_lane == case_lane {
+        project_rank
+    } else {
+        None
+    }
+}
+
 fn priority_ord(p: &str) -> u8 {
     match p {
         "critical" => 0,
@@ -380,7 +406,8 @@ impl Database {
         let sql = format!(
             "SELECT c.id, c.title, c.status, c.priority, c.project_id, p.rank, c.rank,
                     c.assignee_id, c.owner_id, c.visibility, c.org_id, COALESCE(co.bucket, po.bucket),
-                    c.due_at, c.not_before, c.waiting_on, c.waiting_since, c.agent_state, c.created_at
+                    c.due_at, c.not_before, c.waiting_on, c.waiting_since, c.agent_state, c.created_at,
+                    p.status, po.bucket
              FROM cases c
              LEFT JOIN projects p ON p.id = c.project_id
              LEFT JOIN orgs co ON co.id = c.org_id
@@ -390,19 +417,29 @@ impl Database {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], |r| {
+                let bucket: Option<String> = r.get(11)?;
+                let project_rank: Option<i64> = r.get(5)?;
+                let project_status: Option<String> = r.get(18)?;
+                let project_bucket: Option<String> = r.get(19)?;
+                let project_rank = effective_project_rank(
+                    project_rank,
+                    project_status.as_deref(),
+                    Lane::from_bucket(project_bucket.as_deref()),
+                    Lane::from_bucket(bucket.as_deref()),
+                );
                 Ok(OpenCaseRow {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     status: r.get(2)?,
                     priority: r.get(3)?,
                     project_id: r.get(4)?,
-                    project_rank: r.get(5)?,
+                    project_rank,
                     rank: r.get(6)?,
                     assignee_id: r.get(7)?,
                     owner_id: r.get(8)?,
                     visibility: r.get(9)?,
                     case_org_id: r.get(10)?,
-                    bucket: r.get(11)?,
+                    bucket,
                     due_at: r.get(12)?,
                     not_before: r.get(13)?,
                     waiting_on: r.get(14)?,
@@ -693,6 +730,7 @@ impl Database {
             entity: "case".to_string(),
             id: case_id.to_string(),
             lane,
+            project_id: project_id.clone(),
             from,
             to,
             changed: !changed_rows.is_empty(),
@@ -784,6 +822,7 @@ impl Database {
             entity: "project".to_string(),
             id: project_id.to_string(),
             lane,
+            project_id: None,
             from,
             to,
             changed: !changed_rows.is_empty(),

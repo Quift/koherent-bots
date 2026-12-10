@@ -1104,12 +1104,16 @@ async fn main() -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else if out.changed {
+                let scope = match &out.project_id {
+                    Some(pid) => format!("project {pid}"),
+                    None => out.lane.to_string(),
+                };
                 println!(
                     "Ranked {} {} -> #{} in {} ({} others renumbered)",
                     out.entity,
                     out.id,
                     out.to,
-                    out.lane,
+                    scope,
                     out.renumbered.len()
                 );
             } else {
