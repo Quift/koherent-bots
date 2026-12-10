@@ -8,6 +8,7 @@ use koherent::models::{
     AgentState, CaseFilter, NewCase, NewNotification, Priority, Status, Visibility,
 };
 use koherent::ooda::NewDocument;
+use koherent::queue::{Lane, QueueFilter, QueueReport, StateFilter, UndependTarget};
 use koherent::server::{AppState, build_router};
 use koherent::storage::DEFAULT_HEAVY_THRESHOLD_BYTES;
 use koherent::vault::import_vault;
@@ -165,11 +166,63 @@ enum Commands {
         vault_dir: PathBuf,
     },
 
-    /// Atomically claim the next queued agent case or OODA task (used by Hermes cron/workers)
+    /// Atomically claim the next ready agent case (queue order) or OODA task (used by Hermes cron/workers)
     Next {
         #[arg(long, default_value = "hermes-worker")]
         session: String,
+        /// Only claim from this lane (default: arbete, then liv)
+        #[arg(long)]
+        lane: Option<Lane>,
     },
+
+    /// The priority queue: open cases ranked per lane, in state redo / schemalagt / beroende
+    Queue {
+        #[arg(long)]
+        lane: Option<Lane>,
+        /// redo (default) | schemalagt | beroende | alla
+        #[arg(long, default_value = "redo")]
+        state: StateFilter,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// Move a project or case to a position in its rank group (renumbers 1..n)
+    Rank {
+        #[command(subcommand)]
+        action: RankCommands,
+    },
+
+    /// Make a case wait for another case (--on) or for a person (--on-person)
+    Depend {
+        case_id: String,
+        #[arg(
+            long,
+            conflicts_with = "on_person",
+            required_unless_present = "on_person"
+        )]
+        on: Option<String>,
+        #[arg(long)]
+        on_person: Option<String>,
+    },
+
+    /// Remove a dependency (--on <case> | --person); without flags removes all of them
+    Undepend {
+        case_id: String,
+        #[arg(long, conflicts_with = "person")]
+        on: Option<String>,
+        #[arg(long)]
+        person: bool,
+    },
+
+    /// Do not start before a date (real external date or "not before X"), YYYY-MM-DD
+    Schedule {
+        case_id: String,
+        #[arg(long)]
+        not_before: String,
+    },
+
+    /// Clear not_before
+    Unschedule { case_id: String },
 
     /// Send, list, or dismiss multi-device notifications across Omarchy desktops & GrapheneOS
     Notify {
@@ -239,6 +292,73 @@ enum Commands {
         #[arg(long)]
         allow_local_dev: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum RankCommands {
+    /// Rank a project among the open projects of its lane (humans only)
+    Project { id: String, position: usize },
+    /// Rank a case inside its project (or its lane when it has no project)
+    Case { id: String, position: usize },
+}
+
+fn print_queue_text(rep: &QueueReport) {
+    let mut current: Option<(String, String)> = None;
+    for it in &rep.items {
+        let key = (it.lane.to_string(), it.state.to_string());
+        if current.as_ref() != Some(&key) {
+            let c = rep
+                .counts
+                .get(it.lane.as_str())
+                .copied()
+                .unwrap_or_default();
+            println!(
+                "\n== {} / {} ==  (redo {} | schemalagt {} | beroende {})",
+                key.0, key.1, c.redo, c.schemalagt, c.beroende
+            );
+            current = Some(key);
+        }
+        let pos = it
+            .position
+            .map(|p| format!("{p:>3}."))
+            .unwrap_or_else(|| "   -".to_string());
+        let mut extra = Vec::new();
+        if let Some(ref nb) = it.not_before {
+            extra.push(format!("från {nb}"));
+        }
+        if let Some(ref w) = it.waiting_on {
+            extra.push(format!("väntar på @{w}"));
+        }
+        if !it.blocked_by.is_empty() {
+            extra.push(format!("efter {}", it.blocked_by.join(", ")));
+        }
+        if let Some(ref d) = it.due_at {
+            extra.push(format!("deadline {d}"));
+        }
+        let flags = if it.flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", it.flags.join(","))
+        };
+        let extra = if extra.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", extra.join("; "))
+        };
+        println!(
+            "{pos} [{:<8}] {} ({}){extra}{flags}",
+            it.priority, it.title, it.id
+        );
+    }
+    let t = rep.counts.get("total").copied().unwrap_or_default();
+    println!(
+        "\nTotal öppna: {} (redo {} | schemalagt {} | beroende {}) — {}",
+        t.total(),
+        t.redo,
+        t.schemalagt,
+        t.beroende,
+        rep.today
+    );
 }
 
 #[derive(Debug, Subcommand)]
@@ -501,6 +621,18 @@ async fn main() -> Result<()> {
                     s.doc_health.stale,
                     s.doc_health.missing
                 );
+                for l in &s.queue {
+                    println!(
+                        "Kö {}: {} redo | {} schemalagda | {} beroende",
+                        l.lane, l.ready_count, l.scheduled_count, l.dependent_count
+                    );
+                    for (i, it) in l.top_ready.iter().enumerate() {
+                        println!("  {}. [{}] {} ({})", i + 1, it.priority, it.title, it.id);
+                    }
+                    for it in &l.waking_today {
+                        println!("  ⏰ vaknar i dag: {} ({})", it.title, it.id);
+                    }
+                }
                 for g in &s.human_gates {
                     println!(
                         "  ! GATE [{}]: {}",
@@ -956,8 +1088,107 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Next { session } => {
-            let job = db.claim_next_agent_job(&actor, &session)?;
+        Commands::Queue { lane, state, limit } => {
+            let rep = db.queue(&actor, &QueueFilter { lane, state, limit })?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                print_queue_text(&rep);
+            }
+        }
+        Commands::Rank { action } => {
+            let out = match action {
+                RankCommands::Project { id, position } => db.rank_project(&actor, &id, position)?,
+                RankCommands::Case { id, position } => db.rank_case(&actor, &id, position)?,
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else if out.changed {
+                println!(
+                    "Ranked {} {} -> #{} in {} ({} others renumbered)",
+                    out.entity,
+                    out.id,
+                    out.to,
+                    out.lane,
+                    out.renumbered.len()
+                );
+            } else {
+                println!(
+                    "{} {} already at #{} — nothing changed",
+                    out.entity, out.id, out.to
+                );
+            }
+        }
+        Commands::Depend {
+            case_id,
+            on,
+            on_person,
+        } => {
+            let (kind, target, added) = match (on, on_person) {
+                (Some(dep), None) => (
+                    "case",
+                    dep.clone(),
+                    db.add_case_dependency(&actor, &case_id, &dep)?,
+                ),
+                (None, Some(who)) => (
+                    "person",
+                    who.clone(),
+                    db.add_person_dependency(&actor, &case_id, &who)?,
+                ),
+                _ => anyhow::bail!("use exactly one of --on <case> or --on-person <slug>"),
+            };
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "case_id": case_id, "kind": kind, "target": target, "added": added })
+                );
+            } else if added {
+                println!("{case_id} now waits on {kind} {target}");
+            } else {
+                println!("{case_id} already waits on {kind} {target} — nothing changed");
+            }
+        }
+        Commands::Undepend {
+            case_id,
+            on,
+            person,
+        } => {
+            let target = match (on, person) {
+                (Some(dep), false) => UndependTarget::Case(dep),
+                (None, true) => UndependTarget::Person,
+                _ => UndependTarget::All,
+            };
+            db.remove_dependency(&actor, &case_id, &target)?;
+            if cli.json {
+                println!("{}", serde_json::json!({ "ok": true, "case_id": case_id }));
+            } else {
+                println!("Removed dependency from {case_id}");
+            }
+        }
+        Commands::Schedule {
+            case_id,
+            not_before,
+        } => {
+            let changed = db.schedule_case(&actor, &case_id, &not_before)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "case_id": case_id, "not_before": not_before, "changed": changed })
+                );
+            } else {
+                println!("{case_id} not before {not_before}");
+            }
+        }
+        Commands::Unschedule { case_id } => {
+            db.unschedule_case(&actor, &case_id)?;
+            if cli.json {
+                println!("{}", serde_json::json!({ "ok": true, "case_id": case_id }));
+            } else {
+                println!("{case_id} is no longer scheduled");
+            }
+        }
+        Commands::Next { session, lane } => {
+            let job = db.claim_next_agent_job_in_lane(&actor, &session, lane)?;
             if cli.json {
                 println!(
                     "{}",

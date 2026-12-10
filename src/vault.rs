@@ -4,6 +4,7 @@ use crate::models::{
     VaultImportStats, Visibility,
 };
 use crate::orgs::parse_org_yaml;
+use crate::queue::{ImportedQueueFields, parse_ymd};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,8 @@ use std::path::{Path, PathBuf};
 pub fn import_vault(db: &Database, vault_dir: &Path) -> Result<VaultImportStats> {
     let mut stats = VaultImportStats::default();
     let ts = now_iso();
+    // E9a: `after:` edges are resolved once every case of every root has been imported.
+    let mut pending_after: Vec<(String, Vec<String>)> = Vec::new();
 
     // 0. Discover Two-Bucket Multi-Tenant Organizations (`personal/<org>/` & `professional/<org>/`)
     for bucket in ["personal", "professional"] {
@@ -81,6 +84,7 @@ pub fn import_vault(db: &Database, vault_dir: &Path) -> Result<VaultImportStats>
                 Some(&org_slug),
                 &ts,
                 &mut stats,
+                &mut pending_after,
             )?;
         }
     }
@@ -98,7 +102,14 @@ pub fn import_vault(db: &Database, vault_dir: &Path) -> Result<VaultImportStats>
         None,
         &ts,
         &mut stats,
+        &mut pending_after,
     )?;
+
+    for (case_id, after) in &pending_after {
+        stats
+            .warnings
+            .extend(db.apply_imported_after(case_id, after)?);
+    }
 
     let _ = db.record_event(
         "system",
@@ -118,6 +129,7 @@ fn import_planning_root(
     explicit_org: Option<&str>,
     ts: &str,
     stats: &mut VaultImportStats,
+    pending_after: &mut Vec<(String, Vec<String>)>,
 ) -> Result<()> {
     for path in sorted_md_files(&planning_dir.join("pillars")) {
         let Some(stem) = clean_stem(&path) else {
@@ -173,7 +185,15 @@ fn import_planning_root(
         let Some(stem) = clean_stem(&path) else {
             continue;
         };
-        match import_case_file(db, &path, &stem, explicit_org, ts) {
+        match import_case_file(
+            db,
+            &path,
+            &stem,
+            explicit_org,
+            ts,
+            pending_after,
+            &mut stats.warnings,
+        ) {
             Ok(task_cnt) => {
                 stats.cases_imported += 1;
                 stats.tasks_imported += task_cnt;
@@ -262,6 +282,49 @@ fn parse_frontmatter_and_body(content: &str) -> (HashMap<String, String>, &str) 
         return (map, body);
     }
     (map, normalized)
+}
+
+/// Reads a list-valued frontmatter key (`key: [a, b]` or a `- item` block list).
+/// Returns `None` when the key is absent. Items may be plain ids or `[[wikilinks]]`.
+fn frontmatter_list(content: &str, key: &str) -> Option<Vec<String>> {
+    let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let rest = normalized.strip_prefix("---\n")?;
+    let end_idx = rest.find("\n---")?;
+    let lines: Vec<&str> = rest[..end_idx].lines().collect();
+    let clean = |raw: &str| -> Option<String> {
+        let mut t = raw.trim().trim_matches('"').trim_matches('\'').trim();
+        t = t.trim_start_matches("[[").trim_end_matches("]]");
+        let t = t.split(['|', '#']).next().unwrap_or("").trim();
+        let t = t.rsplit('/').next().unwrap_or("").trim();
+        let t = t.strip_suffix(".md").unwrap_or(t);
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    for (i, line) in lines.iter().enumerate() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let v = v.trim();
+        let mut out = Vec::new();
+        if v.is_empty() {
+            for item in &lines[i + 1..] {
+                let t = item.trim_start();
+                let Some(entry) = t.strip_prefix("- ").or_else(|| t.strip_prefix('-')) else {
+                    break;
+                };
+                out.extend(clean(entry));
+            }
+        } else {
+            let inner = v.trim_start_matches('[').trim_end_matches(']');
+            // `[[wikilink]]` items contain brackets; split on commas outside of them is enough
+            // because ids never contain commas.
+            out.extend(inner.split(',').filter_map(clean));
+        }
+        return Some(out);
+    }
+    None
 }
 
 fn extract_heading_title(body: &str, fallback: &str) -> String {
@@ -545,6 +608,8 @@ fn import_case_file(
     stem: &str,
     explicit_org: Option<&str>,
     ts: &str,
+    pending_after: &mut Vec<(String, Vec<String>)>,
+    warnings: &mut Vec<String>,
 ) -> Result<usize> {
     let raw =
         std::fs::read_to_string(path).with_context(|| format!("reading case {}", path.display()))?;
@@ -662,10 +727,49 @@ fn import_case_file(
         vault_path: Some(path.display().to_string()),
         hermes_task_id: None,
         org_id,
+        // E9a queue fields are never written by the upsert; see `apply_imported_queue_fields`.
+        rank: None,
+        not_before: None,
+        waiting_on: None,
+        waiting_since: None,
         created_at,
         updated_at,
     };
     db.upsert_imported_case(&case)?;
+
+    // E9a: queue keys are read only when present. The database is the source of truth, so the
+    // import fills empty values and never overwrites or clears anything (see contract §5).
+    let mut queue_warnings: Vec<String> = Vec::new();
+    let mut queue_fields = ImportedQueueFields::default();
+    if let Some(raw_rank) = fm.get("rank").filter(|s| !s.is_empty()) {
+        match raw_rank.parse::<i64>() {
+            Ok(n) if n >= 1 => queue_fields.rank = Some(n),
+            _ => queue_warnings.push(format!("rank: '{raw_rank}' is not an integer >= 1")),
+        }
+    }
+    if let Some(raw_nb) = fm.get("not-before").filter(|s| !s.is_empty()) {
+        match parse_ymd(raw_nb) {
+            Some(d) => queue_fields.not_before = Some(d.format("%Y-%m-%d").to_string()),
+            None => queue_warnings.push(format!("not-before: '{raw_nb}' is not YYYY-MM-DD")),
+        }
+    }
+    if let Some(raw_who) = fm.get("waiting-on").filter(|s| !s.is_empty()) {
+        let slug = slugify(raw_who);
+        if !slug.is_empty() {
+            queue_fields.waiting_on = Some(slug);
+        }
+    }
+    db.apply_imported_queue_fields(stem, &queue_fields)?;
+    if let Some(after) = frontmatter_list(&raw, "after")
+        && !after.is_empty()
+    {
+        pending_after.push((stem.to_string(), after));
+    }
+    warnings.extend(
+        queue_warnings
+            .into_iter()
+            .map(|w| format!("case {stem}: {w}")),
+    );
 
     // Extract markdown task checkboxes (`- [ ] ...` and `- [x] ... (done YYYY-MM-DD)`).
     let mut task_idx = 0i64;

@@ -9,6 +9,7 @@ pub mod notify;
 pub mod oidc;
 pub mod ooda;
 pub mod orgs;
+pub mod queue;
 pub mod server;
 pub mod storage;
 pub mod vault;

@@ -612,6 +612,26 @@ impl Database {
             "ooda_doc_id TEXT REFERENCES documents(id) ON DELETE SET NULL",
         )?;
 
+        // E9a priority queue (additive + idempotent): ranks, not_before, waiting_on, case_deps.
+        self.ensure_column("projects", "rank", "rank INTEGER")?;
+        self.ensure_column("cases", "rank", "rank INTEGER")?;
+        self.ensure_column("cases", "not_before", "not_before TEXT")?;
+        self.ensure_column("cases", "waiting_on", "waiting_on TEXT")?;
+        self.ensure_column("cases", "waiting_since", "waiting_since TEXT")?;
+        self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS case_deps (
+                case_id            TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+                depends_on_case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+                created_at         TEXT NOT NULL,
+                PRIMARY KEY (case_id, depends_on_case_id),
+                CHECK (case_id <> depends_on_case_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_case_deps_on ON case_deps(depends_on_case_id);
+            CREATE INDEX IF NOT EXISTS idx_cases_rank ON cases(project_id, rank);
+            ",
+        )?;
+
         self.seed_default_actors()?;
         self.seed_default_orgs()?;
         Ok(())
@@ -1293,6 +1313,10 @@ impl Database {
             updated_at: row.get(24)?,
             hermes_task_id: row.get(25)?,
             org_id: row.get(26)?,
+            rank: row.get(27)?,
+            not_before: row.get(28)?,
+            waiting_on: row.get(29)?,
+            waiting_since: row.get(30)?,
         })
     }
 
@@ -1301,7 +1325,7 @@ impl Database {
                owner_id, assignee_id, visibility, agent_state, gate_prompt, workflow_ref,
                lock_session, lock_acquired_at, is_now, planned_start, planned_end, due_at,
                completed_at, estimated_minutes, body_md, vault_path, created_at, updated_at,
-               hermes_task_id, org_id
+               hermes_task_id, org_id, rank, not_before, waiting_on, waiting_since
         FROM cases
     ";
 
@@ -1772,15 +1796,22 @@ impl Database {
     /// Builds the single-request dashboard/bar payload for `viewer`.
     pub fn build_summary(&self, viewer: &Actor) -> Result<SummaryPayload> {
         let all_open = self.list_cases(viewer, &CaseFilter::default())?;
+        let (queue, queue_items) = self.lane_summaries_at(viewer, chrono::Local::now())?;
+        // Focus: the explicit `is_now` case, else the top ready case of the queue
+        // (lanes arbete -> liv, queue order) that is active and assigned to the viewer.
         let now_case = all_open
             .iter()
             .find(|c| c.is_now && c.assignee_id == viewer.id)
             .cloned()
             .or_else(|| {
-                all_open
+                queue_items
                     .iter()
-                    .find(|c| c.status == Status::Active && c.assignee_id == viewer.id)
-                    .cloned()
+                    .find(|i| {
+                        i.state == crate::queue::QueueState::Redo
+                            && i.status == "active"
+                            && i.assignee_id == viewer.id
+                    })
+                    .and_then(|i| all_open.iter().find(|c| c.id == i.id).cloned())
             });
 
         let now_case_tasks = if let Some(ref nc) = now_case {
@@ -1870,6 +1901,7 @@ impl Database {
             unread_notifications,
             unread_notifications_count,
             hermes_cards,
+            queue,
         })
     }
 

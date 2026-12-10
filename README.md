@@ -49,6 +49,17 @@ koherent --actor solveig summary
 # Set active Now task (instantly updates Omarchy Tasks Bar & Native App)
 koherent now <case_id>
 
+# E9a priority queue: rank, dependencies, three derived states (redo / schemalagt / beroende), see contracts/e9-prio-queue.md
+koherent queue [--lane arbete|liv] [--state redo|schemalagt|beroende|alla] [--limit N]
+koherent rank project <id> <position>   # humans only; renumbers 1..n among ranked open projects of the lane
+koherent rank case <id> <position>      # renumbers 1..n inside the project (or the lane, without project)
+koherent depend <case> --on <case>      # cycle-checked
+koherent depend <case> --on-person <slug>
+koherent undepend <case> [--on <case> | --person]
+koherent schedule <case> --not-before 2027-01-15    # not_before is the only date that hides a case; due_at is just a deadline flag
+koherent unschedule <case>
+koherent next [--lane arbete|liv]       # claims the top ready case in queue order
+
 # Two-way Hermes 1.0 ("Olympus") unified kanban.db & archivist hook
 koherent hermes sync
 koherent hermes dispatch <case_id> --profile builder

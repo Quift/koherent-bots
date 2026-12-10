@@ -1,5 +1,6 @@
 use crate::db::Database;
-use crate::models::{Actor, Case, CaseFilter, Document, Status, Task};
+use crate::models::{Actor, Case, Document, Task};
+use crate::queue::Lane;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -26,18 +27,19 @@ impl Database {
         actor: &Actor,
         session_id: &str,
     ) -> Result<Option<AgentJob>> {
-        let candidates = self.list_cases(
-            actor,
-            &CaseFilter {
-                status: Some(Status::Active),
-                assignee_id: Some(actor.id.clone()),
-                project_id: None,
-                agent_state: None,
-                include_closed: false,
-            },
-        )?;
+        self.claim_next_agent_job_in_lane(actor, session_id, None)
+    }
 
-        for candidate in candidates {
+    /// E9a: like [`Self::claim_next_agent_job`] but follows the priority queue. Only `redo`
+    /// cases are claimable, in queue order (lane `arbete` then `liv`, or just `lane`).
+    pub fn claim_next_agent_job_in_lane(
+        &self,
+        actor: &Actor,
+        session_id: &str,
+        lane: Option<Lane>,
+    ) -> Result<Option<AgentJob>> {
+        for case_id in self.claimable_case_ids(actor, lane)? {
+            let candidate = self.get_case(actor, &case_id)?;
             if candidate.lock_session.is_some()
                 && candidate.lock_session.as_deref() != Some(session_id)
             {

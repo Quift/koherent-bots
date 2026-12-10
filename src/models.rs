@@ -323,6 +323,17 @@ pub struct Case {
     pub hermes_task_id: Option<String>,
     #[serde(default)]
     pub org_id: Option<String>,
+    /// E9a: rank inside the project (or, without project, inside the lane). `None` = unranked (sorts last).
+    #[serde(default)]
+    pub rank: Option<i64>,
+    /// E9a: `YYYY-MM-DD`; the case is `schemalagt` until this date.
+    #[serde(default)]
+    pub not_before: Option<String>,
+    /// E9a: person slug the case is waiting on (`beroende`).
+    #[serde(default)]
+    pub waiting_on: Option<String>,
+    #[serde(default)]
+    pub waiting_since: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -506,6 +517,9 @@ pub struct SummaryPayload {
     /// Synced external meetings (e.g. Google Calendar) overlapping today + tomorrow (local time).
     #[serde(default)]
     pub upcoming_meetings: Vec<crate::db::CalendarEvent>,
+    /// E9a: per-lane priority queue overview (top 3 ready, scheduled/dependent counts, waking today).
+    #[serde(default)]
+    pub queue: Vec<crate::queue::LaneSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
