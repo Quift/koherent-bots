@@ -278,7 +278,8 @@ impl Database {
     }
 
     /// "Strategic Cadence as a Service" (`koherent org init-client <slug>`):
-    /// Stamps out `<vault>/professional/<slug>/` (`org.yaml`, `F1–F9` pillars, `planning/`, `products/`)
+    /// Stamps out `<vault>/professional/<slug>/` (`org.yaml` + `pillars/` F1–F9 vision prose;
+    /// `people/`, `wiki/`, `deliverables/`, `records/` are created lazily on first population)
     /// and inserts Card #1 into Hermes `tasks` (`tenant = <slug>`, `assignee = 'scout'`, `Reviews: strategist -> critic`).
     pub fn init_client_org(
         &self,
@@ -291,17 +292,8 @@ impl Database {
             bail!("client slug cannot be empty");
         }
         let client_root = vault_dir.join("professional").join(&slug);
-        for sub in [
-            "planning/pillars",
-            "planning/goals",
-            "planning/contracts",
-            "planning/projects",
-            "planning/cases",
-            "products",
-        ] {
-            std::fs::create_dir_all(client_root.join(sub))
-                .with_context(|| format!("creating {}", client_root.join(sub).display()))?;
-        }
+        std::fs::create_dir_all(client_root.join("pillars"))
+            .with_context(|| format!("creating {}", client_root.join("pillars").display()))?;
 
         let ts = now_iso();
         let org = OrgRecord {
@@ -321,14 +313,26 @@ impl Database {
         for (code, title) in F_PILLARS {
             let pillar_slug = format!("{}-{}-{}", slug, code.to_lowercase(), slugify(title));
             let pillar_path = client_root
-                .join("planning/pillars")
+                .join("pillars")
                 .join(format!("{pillar_slug}.md"));
             if !pillar_path.exists() {
                 let content = format!(
-                    "---\ntype: pillar\ncode: {code}\nowner: pierre-emil\norg: {slug}\ncreated: {today}\n---\n\n# {code} — {title} ({raw_slug})\n\n## Nuläge & Struktur\n\n- (Fylls i av `scout` + `strategist` vid onboarding-diagnostik)\n"
+                    "---\ntype: pillar\ncode: {code}\nowner: pierre-emil\norg: {slug}\ncreated: {today}\n---\n\n# {code} — {title} ({raw_slug})\n\n## Vision & Structural Integrity\n\n- (Populated by `scout` + `strategist` during Day-1 diagnostic; mutable tasks live exclusively in `koherent.db`.)\n"
                 );
                 std::fs::write(&pillar_path, content)?;
             }
+            let _ = self.conn.execute(
+                "INSERT OR IGNORE INTO pillars (id, code, title, domain, owner_id, visibility, vault_path, wiki_path, org_id, updated_at)
+                 VALUES (?1, ?2, ?3, 'professional', 'pierre-emil', 'shared', ?4, ?4, ?5, ?6)",
+                params![
+                    pillar_slug,
+                    code,
+                    format!("{code} — {title} ({raw_slug})"),
+                    pillar_path.display().to_string(),
+                    slug,
+                    ts
+                ],
+            );
         }
 
         // Insert Card #1 into Hermes `tasks` in the unified `koherent.db` WAL database!
@@ -353,7 +357,7 @@ impl Database {
             );
             let epoch = Utc::now().timestamp();
             let body = format!(
-                "Reviews: strategist -> critic\nTenant: `{slug}`\nWorkspace: `{}`\n\n## Onboarding Brief — Strategic Cadence as a Service\n\n1. **`scout`**: Harvest `{raw_slug}`'s public website, positioning, team/offer footprint, and any kickoff notes in `{}/products/` into a clean fact packet.\n2. **`strategist`**: Score initial `F1–F9` structural symmetry across `{}/planning/pillars/`, identify missing feedback loops or unowned bottlenecks, and draft **10 high-leverage diagnostic questions** for Pierre-Emil's executive kickoff session.\n3. **`critic`**: Verify zero fabricated facts before marking complete.",
+                "Reviews: strategist -> critic\nTenant: `{slug}`\nWorkspace: `{}`\n\n## Onboarding Brief — Strategic Cadence as a Service\n\n1. **`scout`**: Harvest `{raw_slug}`'s public website, positioning, team/offer footprint, and any kickoff notes in `{}/deliverables/` into a clean fact packet.\n2. **`strategist`**: Score initial `F1–F9` structural symmetry across `{}/pillars/`, identify missing feedback loops or unowned bottlenecks, and draft **10 high-leverage diagnostic questions** for Pierre-Emil's executive kickoff session.\n3. **`critic`**: Verify zero fabricated facts before marking complete.",
                 client_root.display(),
                 client_root.display(),
                 client_root.display()

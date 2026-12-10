@@ -210,6 +210,10 @@ impl Database {
                 body_md TEXT NOT NULL DEFAULT '',
                 vault_path TEXT,
                 org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL,
+                stability_score INTEGER,
+                last_reviewed_at TEXT,
+                next_review_at TEXT,
+                wiki_path TEXT,
                 updated_at TEXT NOT NULL
             );
 
@@ -259,6 +263,8 @@ impl Database {
                 visibility TEXT NOT NULL DEFAULT 'shared' CHECK(visibility IN ('private', 'shared')),
                 deadline TEXT,
                 products_dir TEXT,
+                vault_dir TEXT,
+                repo_dir TEXT,
                 storage_tier TEXT NOT NULL DEFAULT 'hot' CHECK(storage_tier IN ('hot','server','cold_nas')),
                 body_md TEXT NOT NULL DEFAULT '',
                 vault_path TEXT,
@@ -529,7 +535,13 @@ impl Database {
         self.ensure_column("cases", "hermes_task_id", "hermes_task_id TEXT")?;
         self.ensure_column("cases", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
         self.ensure_column("projects", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column("projects", "vault_dir", "vault_dir TEXT")?;
+        self.ensure_column("projects", "repo_dir", "repo_dir TEXT")?;
         self.ensure_column("pillars", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
+        self.ensure_column("pillars", "stability_score", "stability_score INTEGER")?;
+        self.ensure_column("pillars", "last_reviewed_at", "last_reviewed_at TEXT")?;
+        self.ensure_column("pillars", "next_review_at", "next_review_at TEXT")?;
+        self.ensure_column("pillars", "wiki_path", "wiki_path TEXT")?;
         self.ensure_column("goals", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
         self.ensure_column("contracts", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;
         self.ensure_column("documents", "org_id", "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL")?;

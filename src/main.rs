@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use koherent::db::Database;
 use koherent::hermes1::default_hermes_kanban_db;
 use koherent::mcp::run_mcp_stdio;
+use koherent::migrate::default_archive_dir;
 use koherent::models::{AgentState, CaseFilter, NewCase, NewNotification, Priority, Status, Visibility};
 use koherent::ooda::NewDocument;
 use koherent::server::{AppState, build_router};
@@ -205,6 +206,18 @@ enum Commands {
     Org {
         #[command(subcommand)]
         action: OrgCommands,
+    },
+
+    /// One-time Vault cutover migration (pre-flight backup -> import -> personal/ & professional/ -> retire planning/)
+    MigrateVault {
+        #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        vault_dir: PathBuf,
+        /// Execute the live cutover (omit for safe --dry-run preview)
+        #[arg(long)]
+        cutover: bool,
+        /// Directory for pre-flight tar.gz backup and retired planning/ archive
+        #[arg(long, default_value_os_t = default_archive_dir())]
+        archive_dir: PathBuf,
     },
 
     /// Run the JSON-RPC 2.0 Model Context Protocol (MCP) server over stdin/stdout
@@ -1057,6 +1070,33 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Commands::MigrateVault {
+            vault_dir,
+            cutover,
+            archive_dir,
+        } => {
+            let dry_run = !cutover;
+            let rep = db.migrate_vault_cutover(&actor, &vault_dir, &archive_dir, dry_run)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                let mode = if rep.dry_run { "DRY-RUN" } else { "CUTOVER" };
+                println!(
+                    "[{mode}] Vault {} -> {} moves planned/applied | {} docs relinked | planning retired={} | backup={}",
+                    rep.vault_dir,
+                    rep.files_moved,
+                    rep.docs_relinked,
+                    rep.planning_retired,
+                    rep.backup_archive_path.as_deref().unwrap_or("-")
+                );
+                for a in rep.actions.iter().take(25) {
+                    println!("  [{}] {} -> {}", a.kind, a.src, a.dst);
+                }
+                if rep.actions.len() > 25 {
+                    println!("  ... and {} more actions", rep.actions.len() - 25);
+                }
+            }
+        }
         Commands::Mcp | Commands::Serve { .. } => unreachable!(),
     }
 

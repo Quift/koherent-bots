@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=pierre-emil
+Environment=HERMES_KANBAN_DB=/var/lib/koherent/koherent.db
+Environment=HERMES_KANBAN_BUSY_TIMEOUT_MS=120000
 EnvironmentFile=-/etc/koherent/koherent.env
 ExecStart=/usr/local/bin/koherent serve
 Restart=always

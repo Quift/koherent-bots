@@ -59,6 +59,10 @@ koherent org list
 koherent org init-client <client-slug>
 koherent org set-status <client-slug> inactive --offload
 
+# One-time Vault cutover (pre-flight tar.gz + BLAKE3 backup -> personal/ & professional/ -> retire planning/)
+koherent migrate-vault ~/Documents/Pierre-Emil             # safe dry-run preview
+koherent migrate-vault ~/Documents/Pierre-Emil --cutover   # live cutover
+
 # Bootstrap all 8 Hermes 1.0 persona profiles + review_chain guards
 ~/.hermes/hermes-agent/venv/bin/python scripts/bootstrap-hermes-fleet.py
 

@@ -78,11 +78,13 @@ fn two_bucket_orgs_nda_fencing_inactive_skip_and_init_client() {
     assert_eq!(client_org.parent_org_id.as_deref(), Some("koherent"));
     assert!(onboarding_tid.starts_with("t_"));
     assert!(vault.join("professional/acme-corp/org.yaml").is_file());
-    assert!(vault.join("professional/acme-corp/planning/pillars/acme-corp-f1-value-creation-offer.md").is_file());
+    assert!(vault.join("professional/acme-corp/pillars/acme-corp-f1-value-creation-offer.md").is_file());
+    assert!(!vault.join("professional/acme-corp/planning").exists(), "new client anatomy retires planning/");
 
     // Add a confidential case inside `acme-corp` (members: [pierre-emil] ONLY)
+    std::fs::create_dir_all(vault.join("professional/acme-corp/cases")).unwrap();
     std::fs::write(
-        vault.join("professional/acme-corp/planning/cases/2026-12-09-acme-nda-audit.md"),
+        vault.join("professional/acme-corp/cases/2026-12-09-acme-nda-audit.md"),
         "---\ntype: case\nstatus: active\npriority: high\nowner: pierre-emil\n---\n\n# Acme Confidential M&A Audit\n",
     )
     .unwrap();
@@ -213,4 +215,109 @@ fn archivist_on_worker_exit_verifies_blake3_and_closes_parent_case() {
     assert_eq!(scan.stale_count, 0);
     assert_eq!(scan.fresh_count, 1);
     assert!(db.list_cases(&pe, &CaseFilter::default()).unwrap().is_empty());
+}
+
+#[test]
+fn migrate_vault_cutover_backs_up_reorganizes_strips_active_cases_relinks_docs_and_retires_planning() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let archive = tmp.path().join("archive");
+    let db = Database::open_in_memory().unwrap();
+    let pe = db.get_actor("pierre-emil").unwrap().unwrap();
+
+    // Seed a mini v3.1 Vault
+    for sub in [
+        "planning/pillars",
+        "planning/cases",
+        "planning/contracts/records",
+        "people",
+        "journaling",
+        "products/publix",
+        "knowledge",
+        "ai/scripts",
+    ] {
+        std::fs::create_dir_all(vault.join(sub)).unwrap();
+    }
+    std::fs::write(
+        vault.join("planning/pillars/pierre-emil-p1-health.md"),
+        "# P1 Health & Energy\nVision prose.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vault.join("planning/cases/2026-12-09-cutover-case.md"),
+        "---\ntype: case\nstatus: active\npriority: high\nowner: pierre-emil\n---\n\n# Cutover Case\n- [ ] Step 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vault.join("people/pierre-emil.md"),
+        "# Pierre-Emil\n\n## Aktiva Ärenden\n<!-- ACTIVE-CASES:START -->\n| Old table |\n<!-- ACTIVE-CASES:END -->\n\n## Profile\nKeep this.\n",
+    )
+    .unwrap();
+    std::fs::write(vault.join("people/pierre-emil-cv.md"), "# CV\n").unwrap();
+    std::fs::write(vault.join("people/loup.md"), "# Loup\n").unwrap();
+    std::fs::write(vault.join("people/alexander-hubel.md"), "# Alexander\n").unwrap();
+    std::fs::write(vault.join("journaling/2026-12-09.md"), "Daily note\n").unwrap();
+    let publix_doc = vault.join("products/publix/strategy.md");
+    std::fs::write(&publix_doc, "# PubliX Strategy\n").unwrap();
+    std::fs::write(vault.join("planning/contracts/records/signed-nda.pdf"), "PDF").unwrap();
+    std::fs::write(vault.join("knowledge/books.md"), "# Books\n").unwrap();
+    std::fs::write(vault.join("ai/scripts/generate-active-cases.py"), "# old\n").unwrap();
+
+    // Register PubliX deliverable in OODA manifest BEFORE cutover
+    let _ = db
+        .register_document(
+            &pe,
+            NewDocument {
+                id: Some("doc_publix_strategy".to_string()),
+                project_id: None,
+                case_id: None,
+                title: "PubliX Strategy".to_string(),
+                file_path: publix_doc.display().to_string(),
+                doc_kind: "deliverable".to_string(),
+                required: true,
+                max_age_days: None,
+                default_assignee_id: "writer".to_string(),
+                workflow_ref: None,
+            },
+        )
+        .unwrap();
+
+    // 1. Dry-run touches ZERO files
+    let dry = db.migrate_vault_cutover(&pe, &vault, &archive, true).unwrap();
+    assert!(dry.dry_run);
+    assert!(dry.planning_retired);
+    assert!(vault.join("planning").is_dir());
+
+    // 2. Live cutover!
+    let rep = db.migrate_vault_cutover(&pe, &vault, &archive, false).unwrap();
+    assert!(!rep.dry_run);
+    assert!(rep.backup_blake3.is_some());
+    assert!(std::path::Path::new(rep.backup_archive_path.as_ref().unwrap()).is_file());
+    assert_eq!(rep.cases_imported, 1);
+    assert_eq!(rep.docs_relinked, 1);
+    assert!(rep.planning_retired);
+
+    // Verify new Vault anatomy & planning/ retirement
+    assert!(!vault.join("planning").exists(), "planning/ must be retired out of Vault");
+    assert!(vault.join("personal/pierre-emil/pillars/pierre-emil-p1-health.md").is_file());
+    assert!(vault.join("personal/pierre-emil/cv.md").is_file());
+    assert!(vault.join("personal/famille/people/loup.md").is_file());
+    assert!(vault.join("professional/koherent/people/alexander-hubel.md").is_file());
+    assert!(vault.join("professional/publix/deliverables/strategy.md").is_file());
+    assert!(vault.join("professional/koherent/records/signed-nda.pdf").is_file());
+    assert!(vault.join("library/books.md").is_file());
+    assert!(vault.join("_system").is_dir());
+    assert!(!vault.join("_system/scripts/generate-active-cases.py").exists());
+
+    // Verify ACTIVE-CASES block was stripped from personal/pierre-emil/profile.md
+    let profile_text = std::fs::read_to_string(vault.join("personal/pierre-emil/profile.md")).unwrap();
+    assert!(!profile_text.contains("ACTIVE-CASES:START"));
+    assert!(profile_text.contains("Keep this."));
+
+    // Verify OODA document path was relinked & stays BLAKE3-fresh!
+    let doc = db.get_document("doc_publix_strategy").unwrap();
+    assert!(doc.file_path.ends_with("professional/publix/deliverables/strategy.md"));
+    let (scan, _) = db.scan_documents(&pe).unwrap();
+    assert_eq!(scan.fresh_count, 1);
+    assert_eq!(scan.missing_count, 0);
 }
