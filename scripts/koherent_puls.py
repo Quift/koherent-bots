@@ -443,7 +443,11 @@ class World:
 # =============================================================================================
 # Signals
 # =============================================================================================
-def make_signal(kind: str, lane, ref: str, titel: str, level: int, detalj: dict, members=None) -> dict:
+def make_signal(kind: str, lane, ref: str, titel: str, level: int, detalj: dict, members=None,
+                edge=False, edge_at=None) -> dict:
+    """`edge=True`: an event (a transition), not a state: every occurrence is reported, never anti-tjat'd.
+    `edge_at`: when the event happened; it is reported again if it is later than `last_reported`.
+    Neither is printed (public_item picks fields) nor stored in the state file."""
     sig = {
         "kind": kind,
         "lane": lane,
@@ -455,6 +459,10 @@ def make_signal(kind: str, lane, ref: str, titel: str, level: int, detalj: dict,
     }
     if members is not None:
         sig["members"] = sorted(members)
+    if edge:
+        sig["edge"] = True
+    if edge_at is not None:
+        sig["edge_at"] = edge_at
     return sig
 
 
@@ -466,6 +474,7 @@ def sig_nyss_redo(w: World, prev_states: dict) -> list[dict]:
                 make_signal(
                     "nyss_redo", c["lane"], c["id"], c["title"], 1,
                     {"fran": prev_states[c["id"]], "position": c["position"]},
+                    edge=True,  # already edge-triggered against `states`: one signal per transition
                 )
             )
     return out
@@ -537,6 +546,7 @@ def sig_gates(w: World) -> list[dict]:
             continue
         opened = [e[0] for e in w.case_events(c["id"], ("case.gate_opened",))]
         level, detail = 1, {}
+        newest = max(opened) if opened else None
         if opened:
             days = workdays_between(max(opened).astimezone(w.tz).date(), today)
             level = level_for(days, GATE_LEVELS)
@@ -544,7 +554,8 @@ def sig_gates(w: World) -> list[dict]:
         prompt = (c["gate_prompt"] or "").strip().replace("\n", " ")
         if prompt:
             detail["fraga"] = prompt[:160]
-        out.append(make_signal("gates", c["lane"], c["id"], c["title"], level, detail))
+        # a gate opened after the last report is a NEW gate, even at the same level (contract 9.3)
+        out.append(make_signal("gates", c["lane"], c["id"], c["title"], level, detail, edge_at=newest))
     return out
 
 
@@ -687,15 +698,23 @@ def save_state(path: Path, state: dict) -> None:
 
 
 def is_reportable(sig: dict, prev: dict | None, now: datetime) -> bool:
-    """New, escalated (higher level or new members) or not raised for REPEAT_DAYS."""
+    """New, escalated (higher level or new members), a new occurrence of an edge-triggered signal,
+    or not raised for REPEAT_DAYS."""
     if not prev:
+        return True
+    if sig.get("edge"):
         return True
     if sig["niva"] > int(prev.get("level", 0)):
         return True
     if set(sig.get("members", [])) - set(prev.get("members", [])):
         return True
     last = parse_instant(prev.get("last_reported"), now.tzinfo)
-    return last is None or now - last >= timedelta(days=REPEAT_DAYS)
+    if last is None:
+        return True
+    edge_at = sig.get("edge_at")
+    if edge_at is not None and edge_at.replace(microsecond=0) > last:  # last_reported has second precision
+        return True
+    return now - last >= timedelta(days=REPEAT_DAYS)
 
 
 def record_reported(state: dict, sig: dict, now: datetime) -> None:

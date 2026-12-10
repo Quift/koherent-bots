@@ -427,6 +427,7 @@ class SignalTests(unittest.TestCase):
     def test_kanban_two_hour_boundary(self):
         fx = Fx(self)
         fx.task("t-119", "running", last_heartbeat_at=int(ago(minutes=119).timestamp()))
+        fx.task("t-120", "running", last_heartbeat_at=int(ago(minutes=120).timestamp()))  # exactly 2 h: "över 2 h" is not met
         fx.task("t-121", "running", last_heartbeat_at=int(ago(minutes=121).timestamp()))
         self.assertEqual([s["ref"] for s in self.sigs(fx, "kanban_fast")], ["t-121"])
 
@@ -523,6 +524,49 @@ class RoundTests(unittest.TestCase):
         again = fx.round(mon + timedelta(days=3, minutes=1))  # Thu 11:01: >= 3 days, raised again
         self.assertEqual(again["interrupt"]["ref"], "c")
         self.assertEqual(fx.run(mon + timedelta(days=3, hours=2))[0], SILENT)
+
+    def test_a_second_nyss_redo_transition_inside_three_days_is_raised_again(self):
+        """Contract 9.3: nyss_redo is edge-triggered and comes once per transition, not once per 3 days."""
+        fx = Fx(self)
+        t0 = NOW - timedelta(hours=3)  # 08:00, then half-hour rounds, all inside the puls hours
+        fx.case("blocker")
+        fx.case("blocker2")
+        fx.case("x")
+        fx.dep("x", "blocker")
+        fx.round(t0)  # x is beroende
+        fx.sql("UPDATE cases SET status = 'closed' WHERE id = 'blocker'")
+        first = fx.round(t0 + timedelta(minutes=30))  # transition 1
+        self.assertEqual((first["interrupt"]["kind"], first["interrupt"]["ref"]), ("nyss_redo", "x"))
+        fx.dep("x", "blocker2")
+        self.assertNotIn("nyss_redo", kinds_of(fx.round(t0 + timedelta(minutes=60))))  # beroende again
+        fx.sql("UPDATE cases SET status = 'closed' WHERE id = 'blocker2'")
+        second = fx.round(t0 + timedelta(minutes=90))  # transition 2, an hour after the first report
+        self.assertEqual((second["interrupt"]["kind"], second["interrupt"]["ref"]), ("nyss_redo", "x"))
+        self.assertEqual(fx.run(t0 + timedelta(minutes=120))[0], SILENT)  # still edge-triggered: no third
+
+    def test_a_new_gate_on_the_same_case_inside_three_days_is_raised_again(self):
+        fx = Fx(self)
+        t0 = NOW - timedelta(hours=3)
+        fx.case("g", agent_state="blocked_on_human", gate_prompt="Första frågan?")
+        fx.event("case.gate_opened", "g", t0 - timedelta(minutes=30))
+        first = fx.round(t0)
+        self.assertEqual((first["interrupt"]["kind"], first["interrupt"]["ref"]), ("gates", "g"))
+        self.assertEqual(fx.run(t0 + timedelta(minutes=30))[0], SILENT)  # the same open gate does not nag
+        fx.sql("UPDATE cases SET agent_state = 'idle' WHERE id = 'g'")  # the gate is resolved
+        self.assertEqual(fx.run(t0 + timedelta(minutes=60))[0], SILENT)
+        fx.sql("UPDATE cases SET agent_state = 'blocked_on_human', gate_prompt = 'Andra frågan?' WHERE id = 'g'")
+        fx.event("case.gate_opened", "g", t0 + timedelta(minutes=70))  # a NEW gate, same level 1
+        second = fx.round(t0 + timedelta(minutes=90))
+        self.assertEqual((second["interrupt"]["kind"], second["interrupt"]["ref"]), ("gates", "g"))
+        self.assertEqual(second["interrupt"]["detalj"]["fraga"], "Andra frågan?")
+        self.assertEqual(fx.run(t0 + timedelta(minutes=120))[0], SILENT)  # and that one does not nag either
+
+    def test_a_gate_opened_in_the_same_round_it_was_reported_is_not_new_next_round(self):
+        fx = Fx(self)
+        fx.case("g", agent_state="blocked_on_human")
+        fx.event("case.gate_opened", "g", NOW - timedelta(seconds=1))
+        self.assertEqual(fx.round()["interrupt"]["ref"], "g")
+        self.assertEqual(fx.run(NOW + timedelta(minutes=30))[0], SILENT)
 
     def test_an_escalated_signal_is_raised_again_inside_three_days(self):
         fx = Fx(self)
@@ -795,6 +839,9 @@ class BriefTests(unittest.TestCase):
         fx.event("case.ranked", "private-solveig", datetime.fromisoformat("2026-12-10T11:00:00+01:00"), **{"to": 1})
         fx.task("t-done-today", "done", completed_at=int(datetime.fromisoformat("2026-12-10T14:00:00+01:00").timestamp()))
         fx.task("t-done-before", "done", completed_at=int(datetime.fromisoformat("2026-12-08T14:00:00+01:00").timestamp()))
+        fx.task("t-done-yesterday", "done", completed_at=int(datetime.fromisoformat("2026-12-09T14:00:00+01:00").timestamp()))
+        fx.task("t-done-late-yesterday", "done", completed_at=int(datetime.fromisoformat("2026-12-09T23:59:59+01:00").timestamp()))
+        fx.task("t-done-midnight", "done", completed_at=int(datetime.fromisoformat("2026-12-10T00:00:00+01:00").timestamp()))
         out = fx.round(eve, "--brief", "kvall")
         self.assertEqual(out["brief"], "kvall")
         self.assertEqual(
@@ -802,7 +849,8 @@ class BriefTests(unittest.TestCase):
             [{"id": "done-today", "lane": "arbete", "titel": "Ärende done-today"},
              {"id": "life-done", "lane": "liv", "titel": "Ärende life-done"}],
         )
-        self.assertEqual([t["id"] for t in out["klart_idag"]["kort"]], ["t-done-today"])
+        # only cards done today: yesterday (also 23:59:59) is out, local midnight is in
+        self.assertEqual([t["id"] for t in out["klart_idag"]["kort"]], ["t-done-midnight", "t-done-today"])
         moved = [(m["handelse"], m["id"]) for m in out["flyttat_idag"]]
         self.assertEqual(moved, [("case.ranked", "ranked"), ("case.scheduled", "scheduled"), ("project.ranked", "p1")])
         self.assertEqual(out["flyttat_idag"][0]["fran"], 5)
