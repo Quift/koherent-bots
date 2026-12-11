@@ -500,6 +500,10 @@ pub struct HermesSyncReport {
     /// E10c (remote bridge): cards moved on because the human answered a gate on the server.
     #[serde(default)]
     pub unblocked_from_server: usize,
+    /// E10c (remote bridge): blocked cards cancelled because the human closed the case on the
+    /// server (the card is not re-run).
+    #[serde(default)]
+    pub closed_on_server: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

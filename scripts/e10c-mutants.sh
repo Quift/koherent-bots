@@ -55,4 +55,18 @@ s=s.replace('"visibility": Visibility::Private','"visibility": Visibility::Share
 open('src/bridge.rs','w').write(s)
 EOF
 run "M5 imported card case is shared" a_card_without_a_case_becomes_a_private_case_of_its_person
+# M6: a closed case wakes its blocked card again (human cancel no longer settles the card).
+py <<'EOF'
+s=open('src/bridge.rs').read()
+s=s.replace("if case.status == Status::Closed {\n                        self.cancel_card","if false {\n                        self.cancel_card",1)
+open('src/bridge.rs','w').write(s)
+EOF
+run "M6 closed case wakes its blocked card" a_case_closed_by_the_human_does_not_wake_its_blocked_card
+# M7: any answered gate wakes the card, also when the human took the case over.
+py <<'EOF'
+s=open('src/bridge.rs').read()
+s=s.replace("} else if handed_back_to_agent(&self.me, &case) {","} else if true {",1)
+open('src/bridge.rs','w').write(s)
+EOF
+run "M7 human takeover wakes the card" a_gate_answered_by_a_human_takeover_leaves_the_card_blocked
 exit $fail

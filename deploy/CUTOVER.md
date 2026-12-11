@@ -208,7 +208,7 @@ Kontroll (efter steg 9, när `KOHERENT_URL` och token finns och Hermes startats 
 ```
 P52$ KOHERENT_URL=http://192.168.1.247:8787 koherent --json hermes sync    # rapport utan fel; körs som personen från token
 ```
-Bryggan vägrar en agenttoken och en `kanban.db` som i själva verket är den gemensamma `koherent.db` (alltså om `HERMES_KANBAN_DB` fortfarande pekar dit efter steg 3c). Ärenden måste tilldelas personens egen Hermes (`hermes-pierre-emil` / `hermes-solveig`) för att bli kort; privata ärenden hos den andra personen når aldrig laptopen.
+Bryggan vägrar en agenttoken och en `kanban.db` som i själva verket är den gemensamma `koherent.db` (alltså om `HERMES_KANBAN_DB` fortfarande pekar dit efter steg 3c). Personens egna ärenden som är tilldelade `hermes` eller en profil blir kort; någon annans delade ärende blir bara kort om det är tilldelat personens egen Hermes (`hermes-pierre-emil` / `hermes-solveig`); privata ärenden hos den andra personen når aldrig laptopen.
 
 ## 9. Peka om laptoparna
 

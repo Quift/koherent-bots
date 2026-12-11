@@ -2177,13 +2177,14 @@ fn run_client_hermes(
                 pretty(&rep)?;
             } else {
                 println!(
-                    "Hermes 1.0 sync ({}): {} pushed | {} imported | {} gates synced | {} completions | {} unblocked | {} active cards | {} unreachable",
+                    "Hermes 1.0 sync ({}): {} pushed | {} imported | {} gates synced | {} completions | {} unblocked | {} cancelled | {} active cards | {} unreachable",
                     bridge.me().id,
                     rep.pushed_to_hermes,
                     rep.imported_from_hermes,
                     rep.gates_synced,
                     rep.completed_synced,
                     rep.unblocked_from_server,
+                    rep.closed_on_server,
                     rep.active_hermes_cards,
                     rep.cases_unreachable
                 );

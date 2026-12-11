@@ -802,6 +802,121 @@ fn roundtrip_dispatch_blocked_review_reply_done() {
     assert_eq!(rep["completed_synced"], 0);
 }
 
+/// Dispatches `pe-client`, runs it and blocks it with an ask; returns the card id with the gate
+/// open on the server.
+fn blocked_card_with_open_gate(f: &Fixture, server: &Server, kanban: &Path) -> String {
+    let case = "pe-client";
+    sync(server, &f.pe_token, kanban);
+    let card = card_id_for(kanban, case);
+    set_card(kanban, &card, "running", None);
+    sync(server, &f.pe_token, kanban);
+    comment(
+        kanban,
+        &card,
+        "builder",
+        "Subject: Fråga\nNeed: beslut",
+        1_800_000_000,
+    );
+    set_card(kanban, &card, "blocked", None);
+    let rep = sync(server, &f.pe_token, kanban);
+    assert_eq!(rep["gates_synced"], 1);
+    assert_eq!(
+        case_row(&f.server_db, case)["agent_state"],
+        "blocked_on_human"
+    );
+    card
+}
+
+fn card_status(kanban: &Path, card: &str) -> String {
+    cards(kanban).into_iter().find(|c| c.3 == card).unwrap().2
+}
+
+/// (a) The human cancels a case that has an open gate. The blocked card must not be re-queued:
+/// Hermes would resume work on a case that is over.
+#[test]
+fn a_case_closed_by_the_human_does_not_wake_its_blocked_card() {
+    let f = fixture();
+    let server = start_server(&f.server_db);
+    let kanban = kanban_path(&f, "pe");
+    let case = "pe-client";
+    let card = blocked_card_with_open_gate(&f, &server, &kanban);
+
+    let (st, _) = rest(
+        &server,
+        &f.pe_token,
+        "POST",
+        &format!("/api/v1/cases/{case}/close"),
+        Some(json!({ "outcome": "Avbrutet av människan" })),
+    );
+    assert_eq!(st, 200);
+
+    let rep = sync(&server, &f.pe_token, &kanban);
+    assert_eq!(rep["unblocked_from_server"], 0, "a closed case is not an answer");
+    assert_eq!(rep["closed_on_server"], 1);
+    let st = card_status(&kanban, &card);
+    assert!(
+        st != "ready" && st != "running",
+        "the card must not be runnable again, was {st}"
+    );
+    assert_eq!(st, "cancelled");
+    let last: String = Connection::open(&kanban)
+        .unwrap()
+        .query_row(
+            "SELECT body FROM task_comments WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![card],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(last.contains("Avbrutet av människan") && last.contains("körs inte om"));
+    // The server keeps what the human decided, and later passes change nothing.
+    for _ in 0..2 {
+        let rep = sync(&server, &f.pe_token, &kanban);
+        assert_eq!(rep["unblocked_from_server"], 0);
+        assert_eq!(rep["closed_on_server"], 0);
+        assert_eq!(rep["gates_synced"], 0);
+    }
+    let row = case_row(&f.server_db, case);
+    assert_eq!(row["status"], "closed");
+    assert_eq!(row["status_detail"], "Avbrutet av människan");
+    assert_eq!(card_status(&kanban, &card), "cancelled");
+}
+
+/// (b) The human answers the gate by taking the case over (`next_assignee` = themselves). The
+/// card stays blocked, no new gate appears, and the agent never takes the case back.
+#[test]
+fn a_gate_answered_by_a_human_takeover_leaves_the_card_blocked() {
+    let f = fixture();
+    let server = start_server(&f.server_db);
+    let kanban = kanban_path(&f, "pe");
+    let case = "pe-client";
+    let card = blocked_card_with_open_gate(&f, &server, &kanban);
+
+    let (st, _) = rest(
+        &server,
+        &f.pe_token,
+        "POST",
+        &format!("/api/v1/cases/{case}/resolve-gate"),
+        Some(json!({ "decision": "Jag tar den själv", "next_assignee": "pierre-emil" })),
+    );
+    assert_eq!(st, 200);
+    let before = case_row(&f.server_db, case);
+    assert_eq!(before["assignee_id"], "pierre-emil");
+
+    for _ in 0..3 {
+        let rep = sync(&server, &f.pe_token, &kanban);
+        assert_eq!(rep["unblocked_from_server"], 0, "a takeover is not a hand-back");
+        assert_eq!(rep["gates_synced"], 0, "no new gate for the case the human holds");
+        assert_eq!(card_status(&kanban, &card), "blocked");
+    }
+    // Even if the card were nudged to running by hand, the human keeps the case: the server row
+    // is exactly as the human left it.
+    let after = case_row(&f.server_db, case);
+    assert_eq!(after["assignee_id"], "pierre-emil");
+    assert_eq!(after["agent_state"], before["agent_state"]);
+    assert_eq!(after["status"], before["status"]);
+    assert_eq!(after["gate_prompt"], Value::Null);
+}
+
 /// A card made directly in the laptop's kanban (no case) gets a *private* case owned by the
 /// person, so that a blocked ask can reach the Tasks panel without leaking to the other person.
 #[test]

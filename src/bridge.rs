@@ -100,6 +100,15 @@ pub fn selects_case(me: &Actor, case: &Case) -> bool {
         && (case.owner_id == me.id || case.visibility == Visibility::Shared)
 }
 
+/// True when a resolved gate left the case with an agent: still open, queued/running for an
+/// automated assignee. `idle` (a human took over), `closed` or a human assignee all fail.
+fn handed_back_to_agent(me: &Actor, case: &Case) -> bool {
+    case.status != Status::Closed
+        && matches!(case.agent_state, AgentState::Queued | AgentState::Running)
+        && case.assignee_id != me.id
+        && case.assignee_id != case.owner_id
+}
+
 /// An HTTP answer other than 2xx. Network failures stay [`ClientError::Network`].
 #[derive(Debug)]
 pub struct HttpError {
@@ -392,11 +401,25 @@ impl<'a> Bridge<'a> {
                         self.set_gate(&card.id, true)?;
                     }
                 } else if gate_open {
-                    // The human answered on the server: bring the answer to the card.
-                    self.unblock_card(&card.id, &case.status_detail, "koherent")?;
-                    self.set_gate(&card.id, false)?;
-                    self.retire_alert(&key_gate);
-                    rep.unblocked_from_server += 1;
+                    // The gate is no longer open on the server. Only an answer that handed the
+                    // case back to an agent (open, queued/running, assignee not a human of this
+                    // pair) may wake the card. A cancelled case must not run again, and a case
+                    // the human took over must not be taken back by the agent.
+                    if case.status == Status::Closed {
+                        self.cancel_card(&card.id, &case.status_detail)?;
+                        self.set_gate(&card.id, false)?;
+                        self.mark_settled(&card.id)?;
+                        self.retire_alert(&key_gate);
+                        rep.closed_on_server += 1;
+                    } else if handed_back_to_agent(&self.me, &case) {
+                        self.unblock_card(&card.id, &case.status_detail, "koherent")?;
+                        self.set_gate(&card.id, false)?;
+                        self.retire_alert(&key_gate);
+                        rep.unblocked_from_server += 1;
+                    }
+                    // Otherwise a human has the case: the card stays blocked, and the gate
+                    // record stays so that no new gate is opened for it. If the case is later
+                    // handed back to an agent (or closed), this branch picks that up.
                 } else if case.status != Status::Closed {
                     let prompt = card
                         .last_comment
@@ -1011,6 +1034,36 @@ impl<'a> Bridge<'a> {
             "UPDATE koherent_bridge SET settled = 1 WHERE card_id = ?1",
             params![card_id],
         )?;
+        Ok(())
+    }
+
+    /// A blocked card whose case the human closed on the server: cancel it (with the outcome as a
+    /// comment) so Hermes does not resume work on a case that is over.
+    fn cancel_card(&self, card_id: &str, outcome: &str) -> Result<()> {
+        let tx = self.kanban.unchecked_transaction()?;
+        let epoch = chrono::Utc::now().timestamp();
+        tx.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?1, 'koherent', ?2, ?3)",
+            params![
+                card_id,
+                format!("Ärendet stängdes på servern ({outcome}); kortet körs inte om."),
+                epoch
+            ],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET status = 'cancelled', block_kind = NULL
+             WHERE id = ?1 AND status IN ('blocked', 'failed')",
+            params![card_id],
+        )?;
+        tx.execute(
+            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?1, 'cancelled', ?2, ?3)",
+            params![
+                card_id,
+                json!({ "by": "koherent", "reason": "case closed on the server" }).to_string(),
+                epoch
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
