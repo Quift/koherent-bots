@@ -2,7 +2,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use koherent::db::Database;
-use koherent::models::{AgentState, CaseFilter, FreshnessState, NewCase, Priority, Status, Visibility};
+use koherent::models::{
+    AgentState, CaseFilter, FreshnessState, NewCase, Priority, Status, Visibility,
+};
 use koherent::ooda::NewDocument;
 use koherent::server::{AppState, build_router};
 use koherent::vault::import_vault;
@@ -113,7 +115,9 @@ fn atomic_agent_claim_lock_and_human_gate_handoff() {
     assert_eq!(claimed.lock_session.as_deref(), Some("hermes-worker-1"));
 
     // Another concurrent agent session attempting to claim gets a lock conflict.
-    let err = db.claim_case(&claude, &case.id, "claude-session-9").unwrap_err();
+    let err = db
+        .claim_case(&claude, &case.id, "claude-session-9")
+        .unwrap_err();
     assert!(err.to_string().contains("already locked"));
 
     // Hermes hits a human decision gate -> hands ball back to Pierre-Emil.

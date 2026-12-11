@@ -20,8 +20,8 @@ impl OidcConfig {
         if issuer_url.trim().is_empty() {
             return None;
         }
-        let client_id = std::env::var("KOHERENT_OIDC_CLIENT_ID")
-            .unwrap_or_else(|_| "koherent-web".to_string());
+        let client_id =
+            std::env::var("KOHERENT_OIDC_CLIENT_ID").unwrap_or_else(|_| "koherent-web".to_string());
         let client_secret = std::env::var("KOHERENT_OIDC_CLIENT_SECRET")
             .ok()
             .filter(|s| !s.is_empty());
@@ -297,12 +297,7 @@ pub async fn exchange_code_for_userinfo(
 
 /// Maps Zitadel OIDC claims (`email`, `preferred_username`, `sub`) to a local Life OS actor ID.
 pub fn resolve_actor_from_claims(info: &OidcUserInfo) -> (String, String) {
-    let email_lower = info
-        .email
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
+    let email_lower = info.email.as_deref().unwrap_or("").trim().to_lowercase();
     let user_lower = info
         .preferred_username
         .as_deref()
@@ -313,9 +308,7 @@ pub fn resolve_actor_from_claims(info: &OidcUserInfo) -> (String, String) {
     if email_lower.starts_with("solveig") || user_lower.starts_with("solveig") {
         (
             "solveig".to_string(),
-            info.name
-                .clone()
-                .unwrap_or_else(|| "Solveig".to_string()),
+            info.name.clone().unwrap_or_else(|| "Solveig".to_string()),
         )
     } else if email_lower.starts_with("pierre")
         || user_lower.starts_with("pierre")

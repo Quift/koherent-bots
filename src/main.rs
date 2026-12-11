@@ -728,14 +728,12 @@ async fn main() -> Result<()> {
             eprintln!("koherent: {e}");
             std::process::exit(e.exit_code() as i32);
         }
-        if actor_explicit {
-            if let Err(e) = check_actor_matches_token(cfg, &cli.actor) {
-                let code = e
-                    .downcast_ref::<koherent::client::ClientError>()
-                    .map_or(1, |c| c.exit_code() as i32);
-                eprintln!("koherent: {e:#}");
-                std::process::exit(code);
-            }
+        if actor_explicit && let Err(e) = check_actor_matches_token(cfg, &cli.actor) {
+            let code = e
+                .downcast_ref::<koherent::client::ClientError>()
+                .map_or(1, |c| c.exit_code() as i32);
+            eprintln!("koherent: {e:#}");
+            std::process::exit(code);
         }
     }
 
@@ -1694,7 +1692,11 @@ fn run_client(
             }
         }
         Commands::Now { case_id } => {
-            let v = cfg.call("POST", &format!("/api/v1/cases/{}/now", seg(&case_id)), None)?;
+            let v = cfg.call(
+                "POST",
+                &format!("/api/v1/cases/{}/now", seg(&case_id)),
+                None,
+            )?;
             let c: Case = field(&v, "case")?;
             if as_json {
                 pretty(&c)?;
@@ -1735,7 +1737,10 @@ fn run_client(
             next_assignee,
         } => {
             let req = json!({ "decision": decision, "next_assignee": next_assignee });
-            let v = cfg.post(&format!("/api/v1/cases/{}/resolve-gate", seg(&case_id)), &req)?;
+            let v = cfg.post(
+                &format!("/api/v1/cases/{}/resolve-gate", seg(&case_id)),
+                &req,
+            )?;
             let c: Case = field(&v, "case")?;
             if as_json {
                 pretty(&c)?;
@@ -1769,13 +1774,21 @@ fn run_client(
                 }
             }
             TaskCommands::Toggle { task_id } => {
-                let v =
-                    cfg.call("POST", &format!("/api/v1/tasks/{}/toggle", seg(&task_id)), None)?;
+                let v = cfg.call(
+                    "POST",
+                    &format!("/api/v1/tasks/{}/toggle", seg(&task_id)),
+                    None,
+                )?;
                 let t: Task = field(&v, "task")?;
                 if as_json {
                     pretty(&t)?;
                 } else {
-                    println!("[{}] {} ({})", if t.done { "x" } else { " " }, t.title, t.id);
+                    println!(
+                        "[{}] {} ({})",
+                        if t.done { "x" } else { " " },
+                        t.title,
+                        t.id
+                    );
                 }
             }
         },
@@ -1983,7 +1996,10 @@ fn run_client(
             NotificationCommands::AckDesktop { notification_id } => {
                 cfg.call(
                     "POST",
-                    &format!("/api/v1/notifications/{}/ack-desktop", seg(&notification_id)),
+                    &format!(
+                        "/api/v1/notifications/{}/ack-desktop",
+                        seg(&notification_id)
+                    ),
                     None,
                 )?;
                 if as_json {
@@ -2108,8 +2124,16 @@ async fn run_watch(
         } else {
             println!(
                 "watch: uppdaterade bar-{actor}.json ({}) och calendar-{actor}.ics ({}) i {}",
-                if rep.bar_changed { "ändrad" } else { "oförändrad" },
-                if rep.ics_changed { "ändrad" } else { "oförändrad" },
+                if rep.bar_changed {
+                    "ändrad"
+                } else {
+                    "oförändrad"
+                },
+                if rep.ics_changed {
+                    "ändrad"
+                } else {
+                    "oförändrad"
+                },
                 out_dir.display()
             );
         }

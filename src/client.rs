@@ -136,7 +136,9 @@ impl RemoteConfig {
     }
 
     fn token_from_env() -> Result<String, ClientError> {
-        let token = if let Some(t) = std::env::var(ENV_TOKEN).ok().filter(|t| !t.trim().is_empty())
+        let token = if let Some(t) = std::env::var(ENV_TOKEN)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
         {
             t.trim().to_string()
         } else {
@@ -203,7 +205,9 @@ impl RemoteConfig {
     }
 
     fn connect(&self, read_timeout: Duration) -> Result<TcpStream, ClientError> {
-        let net = |m: String| ClientError::Network(format!("kunde inte nå servern {}: {m}", self.server()));
+        let net = |m: String| {
+            ClientError::Network(format!("kunde inte nå servern {}: {m}", self.server()))
+        };
         let addrs = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .map_err(|e| net(e.to_string()))?;
@@ -221,7 +225,10 @@ impl RemoteConfig {
                 Err(e) => last = Some(e),
             }
         }
-        Err(net(last.map_or_else(|| "ingen adress".to_string(), |e| e.to_string())))
+        Err(net(last.map_or_else(
+            || "ingen adress".to_string(),
+            |e| e.to_string(),
+        )))
     }
 
     fn write_request(
@@ -496,7 +503,9 @@ fn read_body<R: BufRead>(r: &mut R, head: &Head) -> io::Result<Vec<u8>> {
     let too_big = || io::Error::new(io::ErrorKind::InvalidData, "svaret är för stort");
     if head.chunked {
         let mut c = ChunkedReader::new(r);
-        (&mut c).take(MAX_BODY_BYTES as u64 + 1).read_to_end(&mut out)?;
+        (&mut c)
+            .take(MAX_BODY_BYTES as u64 + 1)
+            .read_to_end(&mut out)?;
     } else if let Some(n) = head.content_length {
         if n > MAX_BODY_BYTES {
             return Err(too_big());
@@ -650,7 +659,10 @@ mod tests {
         assert_eq!(c.server(), "192.168.1.247:8787");
         assert_eq!(c.base_path, "");
         let c = RemoteConfig::new("http://host/api-prefix/", "t").unwrap();
-        assert_eq!((c.server().as_str(), c.base_path.as_str()), ("host:80", "/api-prefix"));
+        assert_eq!(
+            (c.server().as_str(), c.base_path.as_str()),
+            ("host:80", "/api-prefix")
+        );
         let c = RemoteConfig::new("http://[::1]:9000", "t").unwrap();
         assert_eq!(c.server(), "[::1]:9000");
         assert!(RemoteConfig::new("https://x:1", "t").is_err());

@@ -163,7 +163,10 @@ pub fn run(cfg: &RemoteConfig, opts: &WatchOptions, stop: Option<Arc<AtomicBool>
         match session(cfg, opts, stop_ref, &mut backoff) {
             Ok(()) => return Ok(()), // stopped
             Err(e) => {
-                log(&format!("{e:#}; ny anslutning om {} s", backoff.as_secs_f32()));
+                log(&format!(
+                    "{e:#}; ny anslutning om {} s",
+                    backoff.as_secs_f32()
+                ));
                 if sleep_unless_stopped(backoff, stop_ref) {
                     return Ok(());
                 }
@@ -200,8 +203,16 @@ fn follow(
     *backoff = opts.backoff_start;
     log(&format!(
         "ansluten som {actor} (bar {}, kalender {})",
-        if rep.bar_changed { "skriven" } else { "oförändrad" },
-        if rep.ics_changed { "skriven" } else { "oförändrad" }
+        if rep.bar_changed {
+            "skriven"
+        } else {
+            "oförändrad"
+        },
+        if rep.ics_changed {
+            "skriven"
+        } else {
+            "oförändrad"
+        }
     ));
 
     let (tx, rx) = mpsc::channel::<Msg>();
@@ -257,8 +268,9 @@ fn follow(
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("händelseströmmen försvann"),
         }
         let now = Instant::now();
-        let debounce_due = dirty_since
-            .is_some_and(|first| now >= last_event + opts.debounce || now >= first + opts.max_debounce);
+        let debounce_due = dirty_since.is_some_and(|first| {
+            now >= last_event + opts.debounce || now >= first + opts.max_debounce
+        });
         if debounce_due || now >= last_sync + opts.refresh {
             // Clear the flag first: an event arriving during the request re-arms it.
             dirty_since = None;

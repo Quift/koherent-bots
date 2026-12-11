@@ -515,7 +515,10 @@ fn explicit_actor_mismatch_is_refused_without_server_write() {
         !cases.to_string().contains("Ska aldrig skapas"),
         "the refused `add` reached the server: {cases}"
     );
-    assert!(!fallback.exists(), "a refused command created a local database");
+    assert!(
+        !fallback.exists(),
+        "a refused command created a local database"
+    );
 }
 
 #[test]

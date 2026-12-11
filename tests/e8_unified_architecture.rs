@@ -55,11 +55,18 @@ conn.close()
         ])
         .status()
         .unwrap();
-    assert!(py_status.success(), "Python WAL write into unified koherent.db failed");
+    assert!(
+        py_status.success(),
+        "Python WAL write into unified koherent.db failed"
+    );
 
     // 4. Rust immediately sees the Python-inserted Hermes 1.0 card inside the same DB!
     let cards = db.read_hermes1_cards_for_viewer(&pe);
-    assert!(cards.iter().any(|c| c.id == "t_py_wal_1" && c.assignee == "builder"));
+    assert!(
+        cards
+            .iter()
+            .any(|c| c.id == "t_py_wal_1" && c.assignee == "builder")
+    );
 }
 
 #[test]
@@ -78,8 +85,15 @@ fn two_bucket_orgs_nda_fencing_inactive_skip_and_init_client() {
     assert_eq!(client_org.parent_org_id.as_deref(), Some("koherent"));
     assert!(onboarding_tid.starts_with("t_"));
     assert!(vault.join("professional/acme-corp/org.yaml").is_file());
-    assert!(vault.join("professional/acme-corp/pillars/acme-corp-f1-value-creation-offer.md").is_file());
-    assert!(!vault.join("professional/acme-corp/planning").exists(), "new client anatomy retires planning/");
+    assert!(
+        vault
+            .join("professional/acme-corp/pillars/acme-corp-f1-value-creation-offer.md")
+            .is_file()
+    );
+    assert!(
+        !vault.join("professional/acme-corp/planning").exists(),
+        "new client anatomy retires planning/"
+    );
 
     // Add a confidential case inside `acme-corp` (members: [pierre-emil] ONLY)
     std::fs::create_dir_all(vault.join("professional/acme-corp/cases")).unwrap();
@@ -113,7 +127,11 @@ fn two_bucket_orgs_nda_fencing_inactive_skip_and_init_client() {
         db.get_case(&solveig, "2026-12-09-acme-nda-audit").is_err(),
         "Solveig must be NDA-fenced from pierre-emil-only client orgs"
     );
-    assert!(db.read_hermes1_cards_for_viewer(&pe).iter().any(|c| c.id == onboarding_tid));
+    assert!(
+        db.read_hermes1_cards_for_viewer(&pe)
+            .iter()
+            .any(|c| c.id == onboarding_tid)
+    );
     assert!(
         !db.read_hermes1_cards_for_viewer(&solveig)
             .iter()
@@ -125,10 +143,13 @@ fn two_bucket_orgs_nda_fencing_inactive_skip_and_init_client() {
     assert!(db.get_case(&pe, "2026-10-01-old-case").is_err());
 
     // 3. Flipping `acme-corp` to `inactive` freezes its Hermes `tasks` card (`scheduled` hold) and persists `org.yaml`!
-    let (updated_org, affected, _) = db.set_org_status(&pe, "acme-corp", "inactive", None).unwrap();
+    let (updated_org, affected, _) = db
+        .set_org_status(&pe, "acme-corp", "inactive", None)
+        .unwrap();
     assert_eq!(updated_org.status, "inactive");
     assert_eq!(affected, 1);
-    let yaml_after = std::fs::read_to_string(vault.join("professional/acme-corp/org.yaml")).unwrap();
+    let yaml_after =
+        std::fs::read_to_string(vault.join("professional/acme-corp/org.yaml")).unwrap();
     assert!(yaml_after.contains("status: inactive"));
     let pe_cards = db.read_hermes1_cards_for_viewer(&pe);
     let frozen = pe_cards.iter().find(|c| c.id == onboarding_tid).unwrap();
@@ -192,7 +213,11 @@ fn archivist_on_worker_exit_verifies_blake3_and_closes_parent_case() {
     let tid = db.dispatch_case_unified(&pe, &case.id, "writer").unwrap();
 
     // Simulate `writer` updating the file on disk & `critic` approving -> `tasks.status = 'done'`
-    std::fs::write(&doc_path, "# Final Verified Q4 Executive Brief\nApproved by critic.\n").unwrap();
+    std::fs::write(
+        &doc_path,
+        "# Final Verified Q4 Executive Brief\nApproved by critic.\n",
+    )
+    .unwrap();
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute(
@@ -214,11 +239,16 @@ fn archivist_on_worker_exit_verifies_blake3_and_closes_parent_case() {
     let (scan, _) = db.scan_documents(&pe).unwrap();
     assert_eq!(scan.stale_count, 0);
     assert_eq!(scan.fresh_count, 1);
-    assert!(db.list_cases(&pe, &CaseFilter::default()).unwrap().is_empty());
+    assert!(
+        db.list_cases(&pe, &CaseFilter::default())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
-fn migrate_vault_cutover_backs_up_reorganizes_strips_active_cases_relinks_docs_and_retires_planning() {
+fn migrate_vault_cutover_backs_up_reorganizes_strips_active_cases_relinks_docs_and_retires_planning()
+ {
     let tmp = TempDir::new().unwrap();
     let vault = tmp.path().join("vault");
     let archive = tmp.path().join("archive");
@@ -259,7 +289,11 @@ fn migrate_vault_cutover_backs_up_reorganizes_strips_active_cases_relinks_docs_a
     std::fs::write(vault.join("journaling/2026-12-09.md"), "Daily note\n").unwrap();
     let publix_doc = vault.join("products/publix/strategy.md");
     std::fs::write(&publix_doc, "# PubliX Strategy\n").unwrap();
-    std::fs::write(vault.join("planning/contracts/records/signed-nda.pdf"), "PDF").unwrap();
+    std::fs::write(
+        vault.join("planning/contracts/records/signed-nda.pdf"),
+        "PDF",
+    )
+    .unwrap();
     std::fs::write(vault.join("knowledge/books.md"), "# Books\n").unwrap();
     std::fs::write(vault.join("ai/scripts/generate-active-cases.py"), "# old\n").unwrap();
 
@@ -283,13 +317,17 @@ fn migrate_vault_cutover_backs_up_reorganizes_strips_active_cases_relinks_docs_a
         .unwrap();
 
     // 1. Dry-run touches ZERO files
-    let dry = db.migrate_vault_cutover(&pe, &vault, &archive, true).unwrap();
+    let dry = db
+        .migrate_vault_cutover(&pe, &vault, &archive, true)
+        .unwrap();
     assert!(dry.dry_run);
     assert!(dry.planning_retired);
     assert!(vault.join("planning").is_dir());
 
     // 2. Live cutover!
-    let rep = db.migrate_vault_cutover(&pe, &vault, &archive, false).unwrap();
+    let rep = db
+        .migrate_vault_cutover(&pe, &vault, &archive, false)
+        .unwrap();
     assert!(!rep.dry_run);
     assert!(rep.backup_blake3.is_some());
     assert!(std::path::Path::new(rep.backup_archive_path.as_ref().unwrap()).is_file());
@@ -298,25 +336,52 @@ fn migrate_vault_cutover_backs_up_reorganizes_strips_active_cases_relinks_docs_a
     assert!(rep.planning_retired);
 
     // Verify new Vault anatomy & planning/ retirement
-    assert!(!vault.join("planning").exists(), "planning/ must be retired out of Vault");
-    assert!(vault.join("personal/pierre-emil/pillars/pierre-emil-p1-health.md").is_file());
+    assert!(
+        !vault.join("planning").exists(),
+        "planning/ must be retired out of Vault"
+    );
+    assert!(
+        vault
+            .join("personal/pierre-emil/pillars/pierre-emil-p1-health.md")
+            .is_file()
+    );
     assert!(vault.join("personal/pierre-emil/cv.md").is_file());
     assert!(vault.join("personal/famille/people/loup.md").is_file());
-    assert!(vault.join("professional/koherent/people/alexander-hubel.md").is_file());
-    assert!(vault.join("professional/publix/deliverables/strategy.md").is_file());
-    assert!(vault.join("professional/koherent/records/signed-nda.pdf").is_file());
+    assert!(
+        vault
+            .join("professional/koherent/people/alexander-hubel.md")
+            .is_file()
+    );
+    assert!(
+        vault
+            .join("professional/publix/deliverables/strategy.md")
+            .is_file()
+    );
+    assert!(
+        vault
+            .join("professional/koherent/records/signed-nda.pdf")
+            .is_file()
+    );
     assert!(vault.join("library/books.md").is_file());
     assert!(vault.join("_system").is_dir());
-    assert!(!vault.join("_system/scripts/generate-active-cases.py").exists());
+    assert!(
+        !vault
+            .join("_system/scripts/generate-active-cases.py")
+            .exists()
+    );
 
     // Verify ACTIVE-CASES block was stripped from personal/pierre-emil/profile.md
-    let profile_text = std::fs::read_to_string(vault.join("personal/pierre-emil/profile.md")).unwrap();
+    let profile_text =
+        std::fs::read_to_string(vault.join("personal/pierre-emil/profile.md")).unwrap();
     assert!(!profile_text.contains("ACTIVE-CASES:START"));
     assert!(profile_text.contains("Keep this."));
 
     // Verify OODA document path was relinked & stays BLAKE3-fresh!
     let doc = db.get_document("doc_publix_strategy").unwrap();
-    assert!(doc.file_path.ends_with("professional/publix/deliverables/strategy.md"));
+    assert!(
+        doc.file_path
+            .ends_with("professional/publix/deliverables/strategy.md")
+    );
     let (scan, _) = db.scan_documents(&pe).unwrap();
     assert_eq!(scan.fresh_count, 1);
     assert_eq!(scan.missing_count, 0);

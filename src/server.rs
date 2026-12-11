@@ -185,9 +185,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/summary", get(summary_handler))
         .route("/api/v1/projects", get(list_projects_handler))
-        .route("/api/v1/projects/{id}/offload", post(offload_project_handler))
-        .route("/api/v1/projects/{id}/hydrate", post(hydrate_project_handler))
-        .route("/api/v1/cases", get(list_cases_handler).post(create_case_handler))
+        .route(
+            "/api/v1/projects/{id}/offload",
+            post(offload_project_handler),
+        )
+        .route(
+            "/api/v1/projects/{id}/hydrate",
+            post(hydrate_project_handler),
+        )
+        .route(
+            "/api/v1/cases",
+            get(list_cases_handler).post(create_case_handler),
+        )
         .route("/api/v1/cases/{id}", get(get_case_handler))
         .route(
             "/api/v1/cases/{id}/tasks",
@@ -196,7 +205,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/cases/{id}/now", post(set_now_handler))
         .route("/api/v1/cases/{id}/claim", post(claim_case_handler))
         .route("/api/v1/cases/{id}/gate", post(open_gate_handler))
-        .route("/api/v1/cases/{id}/resolve-gate", post(resolve_gate_handler))
+        .route(
+            "/api/v1/cases/{id}/resolve-gate",
+            post(resolve_gate_handler),
+        )
         .route("/api/v1/cases/{id}/hermes", post(dispatch_hermes_handler))
         .route("/api/v1/cases/{id}/close", post(close_case_handler))
         // E10a: priority queue (E9) over REST
@@ -211,12 +223,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/gcal/events", get(gcal_events_handler))
         .route("/api/v1/orgs", get(list_orgs_handler))
         .route("/api/v1/tasks/{id}/toggle", post(toggle_task_handler))
-        .route("/api/v1/documents", get(list_docs_handler).post(register_doc_handler))
+        .route(
+            "/api/v1/documents",
+            get(list_docs_handler).post(register_doc_handler),
+        )
         .route("/api/v1/documents/{id}/verify", post(verify_doc_handler))
         .route("/api/v1/ooda/scan", post(ooda_scan_handler))
         .route("/api/v1/notify", post(send_notify_handler))
         .route("/api/v1/notifications", get(list_notifications_handler))
-        .route("/api/v1/notifications/{id}/dismiss", post(dismiss_notification_handler))
+        .route(
+            "/api/v1/notifications/{id}/dismiss",
+            post(dismiss_notification_handler),
+        )
         .route(
             "/api/v1/notifications/{id}/ack-desktop",
             post(ack_notification_desktop_handler),
@@ -230,7 +248,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/caldav/", any(caldav_root_handler))
         .route("/caldav/calendar.ics", get(caldav_ics_handler))
         .route("/caldav/{actor}/", any(caldav_actor_collection_handler))
-        .route("/caldav/{actor}/calendar.ics", get(caldav_actor_ics_handler))
+        .route(
+            "/caldav/{actor}/calendar.ics",
+            get(caldav_actor_ics_handler),
+        )
         .with_state(state)
 }
 
@@ -333,7 +354,10 @@ async fn index_html_handler() -> Response {
 }
 
 async fn manifest_handler() -> Response {
-    static_response("application/manifest+json; charset=utf-8", PWA_MANIFEST_JSON)
+    static_response(
+        "application/manifest+json; charset=utf-8",
+        PWA_MANIFEST_JSON,
+    )
 }
 
 async fn icon_handler() -> Response {
@@ -358,9 +382,7 @@ async fn auth_me_handler(
     })))
 }
 
-async fn oidc_login_handler(
-    State(state): State<Arc<AppState>>,
-) -> Result<Redirect, ApiError> {
+async fn oidc_login_handler(State(state): State<Arc<AppState>>) -> Result<Redirect, ApiError> {
     let Some(ref oidc) = state.oidc else {
         return Ok(Redirect::to("/?oidc=not_configured"));
     };
@@ -383,7 +405,9 @@ async fn oidc_callback_handler(
     Query(q): Query<OidcCallbackQuery>,
 ) -> Result<Response, ApiError> {
     let Some(ref oidc) = state.oidc else {
-        return Err(ApiError::bad_request("OIDC is not configured on this server"));
+        return Err(ApiError::bad_request(
+            "OIDC is not configured on this server",
+        ));
     };
     let verifier = {
         let db = state.open_db()?;
@@ -460,9 +484,7 @@ async fn logout_handler(
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static(
-            "koherent_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-        ),
+        HeaderValue::from_static("koherent_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
     );
     Ok(resp)
 }
@@ -497,7 +519,9 @@ async fn list_projects_handler(
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
     let projects = db.list_projects(&actor)?;
-    Ok(Json(serde_json::json!({ "ok": true, "projects": projects })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "projects": projects }),
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -731,8 +755,7 @@ async fn open_gate_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
-    let (case, ev) =
-        db.open_human_gate(&actor, &id, &req.prompt, req.target_human.as_deref())?;
+    let (case, ev) = db.open_human_gate(&actor, &id, &req.prompt, req.target_human.as_deref())?;
     state.publish(ev);
     Ok(Json(serde_json::json!({ "ok": true, "case": case })))
 }
@@ -895,7 +918,9 @@ async fn send_notify_handler(
     let (notif, ev) = db.send_notification(
         &actor,
         NewNotification {
-            recipient_id: req.recipient_id.unwrap_or_else(|| "pierre-emil".to_string()),
+            recipient_id: req
+                .recipient_id
+                .unwrap_or_else(|| "pierre-emil".to_string()),
             urgency: req.urgency.unwrap_or_else(|| "normal".to_string()),
             title: req.title,
             body: req.body.unwrap_or_default(),
@@ -920,7 +945,9 @@ async fn list_notifications_handler(
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
     let notifs = db.list_unread_notifications(&actor)?;
-    Ok(Json(serde_json::json!({ "ok": true, "notifications": notifs })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "notifications": notifs }),
+    ))
 }
 
 async fn dismiss_notification_handler(
@@ -962,7 +989,9 @@ async fn dispatch_hermes_handler(
     require_server_hermes()?;
     let hermes_db = default_hermes_kanban_db();
     let hid = db.dispatch_case_to_hermes1(&actor, &id, &hermes_db, "default")?;
-    Ok(Json(serde_json::json!({ "ok": true, "hermes_task_id": hid })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "hermes_task_id": hid }),
+    ))
 }
 
 async fn hermes_sync_handler(

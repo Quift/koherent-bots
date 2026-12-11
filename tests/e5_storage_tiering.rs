@@ -61,7 +61,10 @@ fn hot_cold_tiering_preserves_markdown_verifies_blake3_and_rehydrates() {
         .unwrap();
     assert_eq!(off.files_offloaded, 1);
     assert!(script_md.is_file(), "Markdown file must remain local");
-    assert!(!video_mp4.exists(), "Heavy video file evicted after NAS verification");
+    assert!(
+        !video_mp4.exists(),
+        "Heavy video file evicted after NAS verification"
+    );
     assert!(products_dir.join(COLD_MANIFEST_FILENAME).is_file());
     assert_eq!(
         db.get_project(&pe, "2026-09-25-film-elever")
@@ -131,7 +134,10 @@ fn verify_before_evict_never_deletes_local_file_if_nas_write_fails() {
     .unwrap();
 
     let res = db.offload_project_media(&pe, "2026-12-02-digiplant", &broken_nas, 10_000, false);
-    assert!(res.is_err(), "Offload must fail when NAS cannot be written/verified");
+    assert!(
+        res.is_err(),
+        "Offload must fail when NAS cannot be written/verified"
+    );
     assert!(
         raw_clip.is_file(),
         "Local original video MUST remain untouched when NAS verification fails!"
@@ -144,7 +150,8 @@ fn verify_before_evict_never_deletes_local_file_if_nas_write_fails() {
 }
 
 #[test]
-fn grace_window_protects_recently_closed_projects_and_hourly_backup_creates_valid_sqlite_snapshot() {
+fn grace_window_protects_recently_closed_projects_and_hourly_backup_creates_valid_sqlite_snapshot()
+{
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("live.db");
     let recent_dir = tmp.path().join("products/recent");
@@ -258,9 +265,7 @@ fn grace_window_protects_recently_closed_projects_and_hourly_backup_creates_vali
 
     // Open the NAS backup SQLite snapshot directly and verify our case is inside!
     let restored_db = Database::open(&nas_backup.join("db/koherent-latest.db")).unwrap();
-    let cases = restored_db
-        .list_cases(&pe, &CaseFilter::default())
-        .unwrap();
+    let cases = restored_db.list_cases(&pe, &CaseFilter::default()).unwrap();
     assert_eq!(cases.len(), 1);
     assert_eq!(cases[0].id, "case-in-backup");
 }

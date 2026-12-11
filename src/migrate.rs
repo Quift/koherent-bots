@@ -60,9 +60,15 @@ pub fn strip_active_cases_block(raw: &str) -> String {
 
 fn route_pillar_org(stem: &str) -> (&'static str, String) {
     let lower = stem.to_lowercase();
-    if lower.starts_with("pierre-emil") || lower.starts_with("p1-") || lower.starts_with("p2-")
-        || lower.starts_with("p3-") || lower.starts_with("p4-") || lower.starts_with("p5-")
-        || lower.starts_with("p6-") || lower.starts_with("p7-") || lower.starts_with("p8-")
+    if lower.starts_with("pierre-emil")
+        || lower.starts_with("p1-")
+        || lower.starts_with("p2-")
+        || lower.starts_with("p3-")
+        || lower.starts_with("p4-")
+        || lower.starts_with("p5-")
+        || lower.starts_with("p6-")
+        || lower.starts_with("p7-")
+        || lower.starts_with("p8-")
         || lower.starts_with("p9-")
     {
         return ("personal", "pierre-emil".to_string());
@@ -122,7 +128,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_org_manifest(db: &Database, vault_dir: &Path, bucket: &str, org_id: &str, dry_run: bool) -> Result<()> {
+fn ensure_org_manifest(
+    db: &Database,
+    vault_dir: &Path,
+    bucket: &str,
+    org_id: &str,
+    dry_run: bool,
+) -> Result<()> {
     let org_root = vault_dir.join(bucket).join(org_id);
     let kind = match (bucket, org_id) {
         ("personal", "famille") => "household",
@@ -192,11 +204,19 @@ impl Database {
                 .and_then(|n| n.to_str())
                 .unwrap_or("vault");
             let status = Command::new("tar")
-                .args(["-czf", &backup_tar.display().to_string(), "-C", &parent.display().to_string(), leaf])
+                .args([
+                    "-czf",
+                    &backup_tar.display().to_string(),
+                    "-C",
+                    &parent.display().to_string(),
+                    leaf,
+                ])
                 .status()
                 .context("failed spawning tar for pre-flight Vault backup")?;
             if !status.success() {
-                bail!("pre-flight tar backup failed with status {status}; aborting cutover before touching any file");
+                bail!(
+                    "pre-flight tar backup failed with status {status}; aborting cutover before touching any file"
+                );
             }
             let (hash, _) = stream_blake3_and_size(&backup_tar)?;
             rep.backup_archive_path = Some(backup_tar.display().to_string());
@@ -301,7 +321,12 @@ impl Database {
                 };
                 ensure_org_manifest(self, vault_dir, bucket, org_id, dry_run)?;
                 rep.actions.push(CutoverAction {
-                    kind: if strip_active { "profile_strip_active_cases" } else { "person" }.to_string(),
+                    kind: if strip_active {
+                        "profile_strip_active_cases"
+                    } else {
+                        "person"
+                    }
+                    .to_string(),
                     src: src.display().to_string(),
                     dst: dst.display().to_string(),
                 });
@@ -330,8 +355,16 @@ impl Database {
                 let src = entry.path();
                 let name = entry.file_name();
                 let lower = name.to_string_lossy().to_lowercase();
-                let owner = if lower.contains("solveig") { "solveig" } else { "pierre-emil" };
-                let dst = vault_dir.join("personal").join(owner).join("journal").join(&name);
+                let owner = if lower.contains("solveig") {
+                    "solveig"
+                } else {
+                    "pierre-emil"
+                };
+                let dst = vault_dir
+                    .join("personal")
+                    .join(owner)
+                    .join("journal")
+                    .join(&name);
                 ensure_org_manifest(self, vault_dir, "personal", owner, dry_run)?;
                 rep.actions.push(CutoverAction {
                     kind: "journal".to_string(),
@@ -358,7 +391,10 @@ impl Database {
                     continue;
                 };
                 let org_slug = slugify(raw_org);
-                let bucket = if org_slug == "famille" || org_slug == "pierre-emil" || org_slug == "solveig" {
+                let bucket = if org_slug == "famille"
+                    || org_slug == "pierre-emil"
+                    || org_slug == "solveig"
+                {
                     "personal"
                 } else {
                     "professional"
@@ -378,7 +414,9 @@ impl Database {
                     let doc_rows: Vec<(String, String)> = self
                         .conn
                         .prepare("SELECT id, file_path FROM documents WHERE file_path LIKE ?1")?
-                        .query_map(params![format!("{old_prefix}%")], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .query_map(params![format!("{old_prefix}%")], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?
                         .filter_map(|r| r.ok())
                         .collect();
                     for (did, old_path) in doc_rows {
@@ -393,8 +431,12 @@ impl Database {
                     // Update projects.products_dir & vault_dir
                     let proj_rows: Vec<(String, String)> = self
                         .conn
-                        .prepare("SELECT id, products_dir FROM projects WHERE products_dir LIKE ?1")?
-                        .query_map(params![format!("{old_prefix}%")], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .prepare(
+                            "SELECT id, products_dir FROM projects WHERE products_dir LIKE ?1",
+                        )?
+                        .query_map(params![format!("{old_prefix}%")], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?
                         .filter_map(|r| r.ok())
                         .collect();
                     for (pid, old_pdir) in proj_rows {
@@ -452,10 +494,15 @@ impl Database {
             });
             if !dry_run {
                 move_path_safely(&ai_src, &dst)?;
-                for obsolete in ["scripts/generate-active-cases.py", "scripts/health-check.sh"] {
+                for obsolete in [
+                    "scripts/generate-active-cases.py",
+                    "scripts/health-check.sh",
+                ] {
                     let s = dst.join(obsolete);
                     if s.is_file() {
-                        let retired = archive_dir.join("retired-scripts").join(s.file_name().unwrap());
+                        let retired = archive_dir
+                            .join("retired-scripts")
+                            .join(s.file_name().unwrap());
                         let _ = move_path_safely(&s, &retired);
                     }
                 }
