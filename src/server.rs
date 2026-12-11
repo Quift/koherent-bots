@@ -66,6 +66,17 @@ impl AppState {
     pub fn publish(&self, ev: EventRecord) {
         let _ = self.events_tx.send(ev);
     }
+
+    /// Publishes every event `actor_id` recorded after `before` (see `Database::last_event_id`).
+    /// Used by handlers whose DB call records events internally. SSE delivery is filtered per
+    /// subscriber by `event_visible_to`.
+    pub fn publish_since(&self, db: &Database, before: i64, actor_id: &str) {
+        if let Ok(evs) = db.events_after(before, actor_id) {
+            for ev in evs {
+                self.publish(ev);
+            }
+        }
+    }
 }
 
 pub struct ApiError {
@@ -1012,6 +1023,11 @@ async fn sse_stream_handler(
             if !visible {
                 return None;
             }
+            // Strip secondary ids (dependency targets, renumbered peers) this viewer may not see.
+            let ev = st
+                .open_db()
+                .map(|db| db.scrub_event_for(&viewer, &ev))
+                .unwrap_or(ev);
             let data = serde_json::to_string(&ev).ok()?;
             Some(Ok(SseEvent::default().event(ev.event_kind).data(data)))
         }
@@ -1216,11 +1232,13 @@ async fn next_handler(
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
     let session = req
         .session
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "hermes-worker".to_string());
     let job = db.claim_next_agent_job_in_lane(&actor, &session, req.lane)?;
+    state.publish_since(&db, before, &actor.id);
     Ok(Json(serde_json::json!({ "ok": true, "job": job })))
 }
 
@@ -1240,7 +1258,9 @@ async fn rank_case_handler(
     }
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
     let out = db.rank_case(&actor, &id, req.position)?;
+    state.publish_since(&db, before, &actor.id);
     ok_object(&out)
 }
 
@@ -1255,7 +1275,9 @@ async fn rank_project_handler(
     }
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
     let out = db.rank_project(&actor, &id, req.position)?;
+    state.publish_since(&db, before, &actor.id);
     ok_object(&out)
 }
 
@@ -1273,6 +1295,7 @@ async fn depend_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
     let (kind, target, added) = match (req.on, req.on_person) {
         (Some(dep), None) => {
             let added = db.add_case_dependency(&actor, &id, &dep)?;
@@ -1291,6 +1314,7 @@ async fn depend_handler(
             ));
         }
     };
+    state.publish_since(&db, before, &actor.id);
     Ok(Json(serde_json::json!({
         "ok": true, "case_id": id, "kind": kind, "target": target, "added": added
     })))
@@ -1311,6 +1335,7 @@ async fn undepend_handler(
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
     let target = match (req.on, req.person.unwrap_or(false)) {
         (Some(dep), false) => UndependTarget::Case(dep),
         (None, true) => UndependTarget::Person,
@@ -1322,6 +1347,7 @@ async fn undepend_handler(
         }
     };
     db.remove_dependency(&actor, &id, &target)?;
+    state.publish_since(&db, before, &actor.id);
     Ok(Json(serde_json::json!({ "ok": true, "case_id": id })))
 }
 
@@ -1344,7 +1370,9 @@ async fn schedule_handler(
     }
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
     let changed = db.schedule_case(&actor, &id, &req.not_before)?;
+    state.publish_since(&db, before, &actor.id);
     Ok(Json(serde_json::json!({
         "ok": true, "case_id": id, "not_before": req.not_before, "changed": changed
     })))
@@ -1357,7 +1385,9 @@ async fn unschedule_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
     db.unschedule_case(&actor, &id)?;
+    state.publish_since(&db, before, &actor.id);
     Ok(Json(serde_json::json!({ "ok": true, "case_id": id })))
 }
 

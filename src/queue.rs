@@ -727,9 +727,26 @@ impl Database {
             .or(from)
             .unwrap_or(1);
         self.apply_ranks("cases", &changed_rows)?;
+        // E10a: ranks are global per lane/project (hidden cases may be renumbered to keep the
+        // sequence dense), but the *report* of who moved only names cases the actor may see —
+        // otherwise the response and the published `case.ranked` event would leak private ids.
+        let visible: std::collections::HashSet<&str> = group
+            .iter()
+            .filter(|r| {
+                let vis = Visibility::from_str(&r.visibility).unwrap_or(Visibility::Shared);
+                self.can_view_in_org(
+                    actor,
+                    &r.owner_id,
+                    vis,
+                    Some(&r.assignee_id),
+                    r.case_org_id.as_deref(),
+                )
+            })
+            .map(|r| r.id.as_str())
+            .collect();
         let renumbered: Vec<RankAssignment> = changed_rows
             .iter()
-            .filter(|a| a.id != case_id)
+            .filter(|a| a.id != case_id && visible.contains(a.id.as_str()))
             .cloned()
             .collect();
         let outcome = RankOutcome {
@@ -819,9 +836,18 @@ impl Database {
             .or(from)
             .unwrap_or(1);
         self.apply_ranks("projects", &changed_rows)?;
+        // E10a: report only projects the actor may see (see `rank_case`).
+        let visible: std::collections::HashSet<&str> = group
+            .iter()
+            .filter(|p| {
+                let vis = Visibility::from_str(&p.visibility).unwrap_or(Visibility::Shared);
+                self.can_view_in_org(actor, &p.owner_id, vis, None, p.org_id.as_deref())
+            })
+            .map(|p| p.id.as_str())
+            .collect();
         let renumbered: Vec<RankAssignment> = changed_rows
             .iter()
-            .filter(|a| a.id != project_id)
+            .filter(|a| a.id != project_id && visible.contains(a.id.as_str()))
             .cloned()
             .collect();
         let outcome = RankOutcome {

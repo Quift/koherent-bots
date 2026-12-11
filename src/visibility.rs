@@ -132,4 +132,70 @@ impl Database {
             _ => own,
         }
     }
+
+    /// Returns `ev` with every reference to something `viewer` may not see removed from the
+    /// payload. The event as a whole is already known to be visible (see
+    /// [`Self::event_visible_to`]); this strips the *secondary* ids it mentions:
+    ///
+    /// * `case.dependency_added|removed` — the `depends_on*` target (a case that only the
+    ///   actor may see).
+    /// * `case.ranked|project.ranked` — `renumbered` entries for hidden cases/projects.
+    pub fn scrub_event_for(&self, viewer: &Actor, ev: &EventRecord) -> EventRecord {
+        let mut out = ev.clone();
+        if viewer.kind == "system" {
+            return out;
+        }
+        let Some(obj) = out.payload.as_object_mut() else {
+            return out;
+        };
+        match ev.event_kind.as_str() {
+            "case.dependency_added" => {
+                let hidden = obj
+                    .get("depends_on")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| !self.case_visible_to(viewer, id));
+                if hidden {
+                    for k in ["depends_on", "depends_on_title", "depends_on_status"] {
+                        obj.remove(k);
+                    }
+                }
+            }
+            "case.dependency_removed" => match obj.get("depends_on").cloned() {
+                Some(serde_json::Value::String(id)) if !self.case_visible_to(viewer, &id) => {
+                    obj.remove("depends_on");
+                }
+                Some(serde_json::Value::Array(ids)) => {
+                    let keep: Vec<serde_json::Value> = ids
+                        .into_iter()
+                        .filter(|v| {
+                            v.as_str()
+                                .is_some_and(|id| self.case_visible_to(viewer, id))
+                        })
+                        .collect();
+                    obj.insert("depends_on".into(), serde_json::Value::Array(keep));
+                }
+                _ => {}
+            },
+            "case.ranked" | "project.ranked" => {
+                let is_case = ev.event_kind == "case.ranked";
+                if let Some(serde_json::Value::Array(rows)) = obj.get("renumbered").cloned() {
+                    let keep: Vec<serde_json::Value> = rows
+                        .into_iter()
+                        .filter(|r| {
+                            r.get("id").and_then(|v| v.as_str()).is_some_and(|id| {
+                                if is_case {
+                                    self.case_visible_to(viewer, id)
+                                } else {
+                                    self.project_visible_to(viewer, id)
+                                }
+                            })
+                        })
+                        .collect();
+                    obj.insert("renumbered".into(), serde_json::Value::Array(keep));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
 }

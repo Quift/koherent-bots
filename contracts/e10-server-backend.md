@@ -53,11 +53,14 @@ All läsning och skrivning går genom `Database::can_view_in_org(viewer, owner_i
 4. Direkt åtkomst till ett dolt ärende (`GET /cases/{id}`, `POST /cases/{id}/…`) ger `403`. (Befintligt beteende; id:n är läsbara slugs, så förekomsten är ingen hemlighet inom hushållet.)
 5. Notiser syns bara för mottagaren (`recipient_id` = personen, `both` eller `all`). Att kvittera (`dismiss`, `ack-desktop`) en annans notis ger `404`.
 
+6. **Ärenden utan org (`org_id IS NULL`) är synliga för båda människorna när de är `shared`.** Orgregeln i punkt 2 gäller bara ärenden som har en org; utan org finns inget medlemskap att kontrollera. Det är CLI:ns befintliga beteende och koden gör samma sak, men det motverkar syftet med att skydda Pierre-Emils kundärenden för Solveig. På kopian 2026-12-11: 112 av Pierre-Emils ärenden (54 öppna) har ingen org och är `shared`. Se E10a.8 och `deploy/CUTOVER.md` steg 6b (mänsklig gate före Solveigs token).
+7. **Rank är global per lane/projekt.** `rank case|project` flyttar ett ärende bland *alla* öppna rankade ärenden i gruppen och numrerar om tätt `1..n`, även ärenden som den som anropar inte ser (annars skulle rankvärdena kollidera). Det som *rapporteras* filtreras däremot: `renumbered` i svaret, i den lagrade `case.ranked`/`project.ranked`-händelsen och i SSE nämner bara ärenden/projekt som mottagaren får se. Det som läcker är att positionerna (`from`/`to`) räknar med dolda ärenden; id:n och titlar läcker inte.
+
 SSE (`/api/v1/events/stream`) filtreras per prenumerant med `Database::event_visible_to`: `case`-/`task`-/`document`-händelser följer ärendets synlighet, `notification`-händelser går bara till mottagaren, `vault`-händelser går till alla, allt annat (t.ex. `actor`, `auth`) bara till den som orsakade händelsen. En händelse som inte syns skickas inte alls.
 
 ### 1.4 Skrivningar publicerar händelser
 
-Varje REST-skrivning som idag anropar `state.publish(ev)` gör det fortfarande. De nya skrivande endpoints (`rank`, `depend`, `undepend`, `schedule`, `unschedule`, `next`) publicerar händelsen som `db.rs`/`queue.rs` redan registrerar (`case.ranked`, `case.dependency_added`, …), så att `koherent watch` (E10b) kan uppdatera bar-filerna.
+Varje REST-skrivning som idag anropar `state.publish(ev)` gör det fortfarande. De nya skrivande endpoints (`rank`, `depend`, `undepend`, `schedule`, `unschedule`, `next`) publicerar händelsen som `db.rs`/`queue.rs` redan registrerar (`case.ranked`, `case.dependency_added`, …), så att `koherent watch` (E10b) kan uppdatera bar-filerna. Handlern läser högsta `events.id` före anropet och publicerar allt som anroparen registrerade efter det (`AppState::publish_since`), inklusive `case.claimed` för `next`. Före leverans till en prenumerant strippas sekundära id:n den inte får se (`Database::scrub_event_for`): beroendemålet i `case.dependency_added|removed` (`depends_on`, `depends_on_title`, `depends_on_status`) och dolda poster i `renumbered`.
 
 ---
 
@@ -137,7 +140,7 @@ Verifiering: `sha`-raden i `.blake3` ska stämma med `b3sum`/`koherent`-hashen, 
 ## E10a.7 Klart när (E10a)
 
 - [ ] Detta dokument finns och täcker E10a–c.
-- [ ] `cargo build --release`, `cargo test --offline`, `cargo clippy --all-targets -- -D warnings` gröna; tester för varje ny endpoint inklusive synlighet (privat ärende från en annan människa syns inte och räknas inte), SSE-filtrering, `--allow-local-dev`-vägran, backupgallring och BLAKE3-filer.
+- [ ] `cargo build --release`, `cargo test --offline`, `cargo clippy --all-targets -- -D warnings` gröna; tester för varje ny endpoint inklusive synlighet (privat ärende från en annan människa syns inte och räknas inte), SSE-filtrering och -publicering för de skrivande endpoints, rank utan läckta id:n, `doc_health` per person, `--allow-local-dev`-vägran, backupgallring och BLAKE3-filer.
 - [ ] `koherentd` kör som systemtjänst på `vardagsrum` mot kopian; `GET /api/v1/queue?state=alla` från P52:an har lika många poster som lokal `queue --state alla` mot samma kopia.
 - [ ] `sudo ufw status` visar `8787/tcp ALLOW IN 192.168.1.0/24` och inget annat nytt; en andra installerarkörning ger `0 changes`.
 - [ ] NAS-backup med `.blake3` finns och klarar `PRAGMA integrity_check`.
@@ -147,6 +150,8 @@ Verifiering: `sha`-raden i `.blake3` ska stämma med `b3sum`/`koherent`-hashen, 
 
 ## E10a.8 Kända begränsningar som människan ska känna till
 
+- **Ärenden utan org syns för Solveig om de är `shared`** (112 av Pierre-Emils ärenden, 54 öppna, på kopian 2026-12-11; bland dem `hermes-t_*`-ärenden och kundärenden som `…-sense-pitch-wallerstein`). Koden följer CLI:ns regel, så detta är ingen bugg i E10a utan ett integritetsbeslut som Pierre-Emil tar före Solveigs token (`deploy/CUTOVER.md` steg 6b: backfilla `org_id`/sätt `private`, ändra regeln, eller acceptera uttryckligen). Skuggläget verifierade bara `visibility='private'`; slutkontrollen (steg 10) täcker nu också ärenden utan org.
+- **Rank är global** (se §1.3 punkt 7): dolda ärenden kan omnumreras av någon annans `rank`, men namnges aldrig.
 - **OODA-skanningen (`ooda scan`, `storage sweep`) lämnas avstängd på servern.** Den läser dokument och projektmappar i valvet, som inte finns på servern förrän E11. Ingen timer kör den på P52:an heller idag, så ingenting försämras, men dokumentfärskheten är blind tills E11 (eller tills skanningen får köras mot valvet via klienten).
 - `POST /documents` och `/ooda/scan` finns kvar men arbetar mot serverns filsystem; användbara först efter E11.
 - LUKS: efter strömavbrott väntar servern på lösenfras vid konsolen tills dropbear-upplåsning är gjord (instruktion i `CUTOVER.md`, görs med Pierre-Emil på plats).

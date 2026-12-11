@@ -62,6 +62,7 @@ P52$ scp $CUT/koherent-cutover.db vardagsrum:koherent-cutover.db
 SRV$ sha256sum ~/koherent-cutover.db            # ska vara samma hash som ovan
 ```
 **Aldrig `cp` av den levande filen** (WAL). Alltid `.backup`.
+När databasen är installerad på servern (steg 4) och verifierad (steg 5) raderas kopiorna med full data på servern: `SRV$ shred -u ~/koherent-cutover.db` samt `SRV$ shred -u ~/koherent-e10a/copy.db` (skuggkopian från E10a, om den finns kvar). `$CUT` på P52:an är den frysta rollbackkällan och sparas enligt slutet av steg 10.
 
 ## 3. Dela Hermes-tabellerna (alternativ B: varje laptop har egen `kanban.db`)
 
@@ -92,7 +93,7 @@ Om den nya binären ska ut: `SRV$ mkdir -p ~/koherent-e10a/target/release ~/kohe
 `SRV$ cd ~/koherent-e10a && sudo ./deploy/install-livingroom-server.sh --dry-run`, läs listan, och `sudo ./deploy/install-livingroom-server.sh --apply`
 (startar om `koherentd` när binären ändrats; kör `--apply` igen: ska säga `0 change(s)`). Annars: `SRV$ sudo systemctl start koherentd`.
 
-Servern kör **bara en skrivare** (`koherentd`). Starta inte `koherent`-CLI mot `/var/lib/koherent/koherent.db` med skrivande kommandon vid sidan om, förutom `token create` i steg 7.
+Servern kör **bara en skrivare mot nätverket** (`koherentd`); undantagen är `token create` i steg 7 och `gcal sync` i steg 8 (samma värd, lokal WAL). Starta inte `koherent`-CLI mot `/var/lib/koherent/koherent.db` med skrivande kommandon vid sidan om, förutom `token create` i steg 7.
 
 ## 5. Verifiera servern (P52:an har inga tokens ännu: använd tokens från steg 7 eller kör dessa efter steg 7)
 
@@ -116,6 +117,20 @@ SRV$ cd /mnt/nas/admin/koherent/backups/db && cat koherent-latest.db.blake3 && s
 ```
 `ok` och rätt antal ärenden. BLAKE3 kan kontrolleras oberoende: `uv run --with blake3 python -c "import blake3,sys; print(blake3.blake3(open('koherent-latest.db','rb').read()).hexdigest())"` ska vara hashen i `.blake3`-filen.
 
+## 6b. Mänsklig gate: ärenden utan org (före tokens)
+
+Solveig ska inte få en token förrän detta är avgjort. Ett ärende utan `org_id` begränsas inte av något orgmedlemskap, så `shared` betyder "syns för båda". På kopian från 2026-12-11 gällde det 112 av Pierre-Emils ärenden (54 öppna), bland dem `hermes-t_*`-ärenden vars text är kortinnehåll från kanban, och kundärenden (`…-sense-pitch-wallerstein`). `visibility='private'` räcker alltså inte som skydd.
+```
+SRV$ sqlite3 /var/lib/koherent/koherent.db "SELECT count(*), sum(status!='closed') FROM cases WHERE org_id IS NULL AND owner_id='pierre-emil' AND visibility='shared' AND (assignee_id IS NULL OR assignee_id!='solveig');"
+SRV$ sqlite3 /var/lib/koherent/koherent.db "SELECT id, title FROM cases WHERE org_id IS NULL AND owner_id='pierre-emil' AND visibility='shared' AND status!='closed' ORDER BY id;"
+```
+**Pierre-Emil bestämmer** (ingen agent väljer åt honom), ett av:
+1. **Backfilla `org_id`** (till exempel `koherent` för kundärenden, `famille` för det som ska delas) och/eller sätt `visibility='private'` på resten. Gör det mot servern medan `koherentd` är stoppad (`sudo systemctl stop koherentd` … `start`) och anteckna vilka id:n som ändrades.
+2. **Ändra regeln** i koden (ärenden utan org syns bara för ägaren/assignee) och släpp ny binär. Det är en kodändring med egen granskning, inte en flyttdagsåtgärd.
+3. **Acceptera** och skriv beslutet i beslutsloggen. Då är det ett medvetet val att Solveig ser dessa ärenden.
+
+Kör frågan igen: resultatet ska vara `0` (alternativ 1/2) eller ett dokumenterat beslut (alternativ 3) innan steg 7.
+
 ## 7. Nya tokens (en per människa, agenter vid behov)
 
 Skuggtokens finns bara i skuggkopian och försvann i steg 4. Skapa nya mot den skarpa databasen på servern (kommandot skriver token på stdout; fånga den direkt i en 0600-fil, skriv den inte i terminalen):
@@ -134,7 +149,7 @@ Klientens miljö på laptoparna (E10b): `KOHERENT_URL=http://192.168.1.247:8787`
 
 ## 8. Google-kalendern flyttas (exakt en värd per konto)
 
-`gcal sync` ska köra på **en** värd. P52-timern stoppades i steg 1; nu startas den på servern. `gcal_push_map` följde med i databasen, så inga dubbla Google-händelser skapas.
+`gcal sync` ska köra på **en** värd. (Undantag från "bara en skrivare": `koherent gcal sync` skriver direkt i `/var/lib/koherent/koherent.db` bredvid `koherentd`. Det är samma värd och samma lokala WAL-fil, så SQLite serialiserar skrivningarna; det är en kort schemalagd körning, inte ett nätverksmonterat andra skrivställe. Lägg aldrig en skrivare på en annan maskin.) P52-timern stoppades i steg 1; nu startas den på servern. `gcal_push_map` följde med i databasen, så inga dubbla Google-händelser skapas.
 
 ```
 P52$ ssh vardagsrum 'install -d -m700 ~/.google_workspace_mcp/credentials'
@@ -182,6 +197,7 @@ Solveigs laptop: installera `koherent`-binären, token enligt steg 7, `KOHERENT_
 
 - [ ] `koherent --json queue --state alla` från båda laptoparna = serverns antal (steg 5).
 - [ ] Solveig ser **inte** Pierre-Emils privata ärenden: `koherent --json cases --all` och `summary` på hennes laptop innehåller inga id:n från `sqlite3 $CUT/koherent-cutover.db "select id from cases where visibility='private' and owner_id='pierre-emil'"`.
+- [ ] Solveig ser **inte** Pierre-Emils ärenden utan org, utom dem som beslutet i steg 6b lämnade öppna: `koherent --json cases --all` på hennes laptop mot `sqlite3 $CUT/koherent-cutover.db "select id from cases where org_id is null and owner_id='pierre-emil' and visibility='shared' and (assignee_id is null or assignee_id!='solveig')"`, minus det som backfillades.
 - [ ] Ett nytt ärende skapat på P52:an syns på Solveigs laptop om det är delat, annars inte.
 - [ ] `hermes kanban list` på P52:an visar Pierre-Emils 18 kort; Solveigs kanban är tom och innehåller inga kundärenden.
 - [ ] NAS-backup (steg 6) ok; `systemctl list-timers koherent-nas-backup.timer` visar nästa körning.
@@ -300,17 +316,23 @@ Bästa praxis: reservera `192.168.1.247` för serverns MAC i routern (DHCP-reser
    SRV$ cat /etc/cmdline.d/dropbear-net.conf
    ```
    Hookarna ska synas i bygget utan fel. Hellre ingen omstart än en halvbyggd UKI.
-6. **Omstart med Pierre-Emil vid tangentbordet** (`sudo systemctl reboot`). Vänta tills servern svarar på port 222 (tills `nc -zv 192.168.1.247 222` lyckas) och lås upp över SSH. Syns ingen port 222 inom en minut: skriv lösenfrasen lokalt vid skärmen (då är något fel, se "Går det snett").
-   
+6. **Omstart med Pierre-Emil vid tangentbordet** (`sudo systemctl reboot`). Vänta tills initramfs svarar och lås upp över SSH. **Porten beror på paketet** och är inte verifierad här (paketen är inte installerade): `mkinitcpio-dropbear` i `extra` lyssnar på **22**, medan `mkinitcpio-extras` (AUR) lyssnar på **222** (Arch-wikin). Därför:
+   - **Före omstarten** (efter steg 1): läs `mkinitcpio -H dropbear`; hjälptexten säger vilken port och vilken inställning som styr den. Sätt porten uttryckligen om hjälptexten tillåter det (helst 222, så att initramfs-värdnyckeln aldrig krockar med port 22), och skriv ner värdet i `references/livingroom-host.md`.
+   - **Vid omstarten**: pröva båda och använd den som svarar innan vanliga `sshd` är uppe (på port 22 syns skillnaden på att värdnyckeln är en annan än den `ssh vardagsrum` känner; `HostKeyAlias` nedan hindrar förväxling):
+     ```
+     P52$ for port in 222 22; do nc -zv -w2 192.168.1.247 $port && echo "initramfs svarar på $port"; done
+     ```
+     Svarar ingen port inom en minut: skriv lösenfrasen lokalt vid skärmen (då är något fel, se "Går det snett").
+
    ```
-   P52$ ssh -i ~/.ssh/vardagsrum-unlock -p 222 -o HostKeyAlias=vardagsrum-initrd -o StrictHostKeyChecking=accept-new root@192.168.1.247
+   P52$ ssh -i ~/.ssh/vardagsrum-unlock -p <port> -o HostKeyAlias=vardagsrum-initrd -o StrictHostKeyChecking=accept-new root@192.168.1.247
    ```
    Skriv lösenfrasen. Efter upplåsning stänger dropbear och vanliga `sshd` (port 22) tar över efter en halv minut: `ssh vardagsrum`. (`HostKeyAlias` behövs eftersom initramfs har egna värdnycklar och annars krockar med `known_hosts` för port 22.)
 7. Lägg en post i `~/.ssh/config` på laptoparna:
    ```
    Host vardagsrum-unlock
      HostName 192.168.1.247
-     Port 222
+     Port <port från steg 6>
      User root
      IdentityFile ~/.ssh/vardagsrum-unlock
      HostKeyAlias vardagsrum-initrd

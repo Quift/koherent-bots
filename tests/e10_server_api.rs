@@ -973,6 +973,282 @@ async fn sse_stream_only_delivers_events_the_subscriber_may_see() {
     assert_eq!(sv, ["case.updated", "notification.sent", "vault.imported"]);
 }
 
+/// Reads SSE frames until `wait` passes; returns `(event kind, parsed data)` pairs.
+async fn read_sse_events(body: &mut Body, wait: Duration) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(frame))) = tokio::time::timeout(left, body.frame()).await else {
+            break;
+        };
+        if let Some(data) = frame.data_ref() {
+            let text = String::from_utf8_lossy(data).to_string();
+            let mut kind = None;
+            for line in text.lines() {
+                if let Some(k) = line.strip_prefix("event:") {
+                    kind = Some(k.trim().to_string());
+                } else if let Some(d) = line.strip_prefix("data:")
+                    && let Some(k) = kind.take()
+                {
+                    out.push((k, serde_json::from_str(d.trim()).unwrap_or(Value::Null)));
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn subscribe(h: &Harness, token: &str) -> Body {
+    let resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events/stream")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.into_body()
+}
+
+#[tokio::test]
+async fn queue_write_endpoints_publish_events_per_viewer_and_scrub_hidden_ids() {
+    let h = harness();
+    seed_visibility_cases(&h);
+    h.case("h1", "famille", "pierre-emil", "shared", "hermes");
+    for (id, rank) in [("pe-private", 1), ("shared-famille", 2)] {
+        h.sql
+            .execute(
+                "UPDATE cases SET rank = ?1 WHERE id = ?2",
+                params![rank, id],
+            )
+            .unwrap();
+    }
+    let mut pe = subscribe(&h, &h.pe_token).await;
+    let mut sv = subscribe(&h, &h.solveig_token).await;
+    let t = h.pe_token.clone();
+    for (uri, body) in [
+        (
+            "/api/v1/cases/pe-private/schedule",
+            json!({"not_before": "2030-01-01"}),
+        ),
+        (
+            "/api/v1/cases/shared-famille/schedule",
+            json!({"not_before": "2030-01-02"}),
+        ),
+        (
+            "/api/v1/cases/shared-famille/depend",
+            json!({"on": "pe-client"}),
+        ),
+        ("/api/v1/cases/shared-famille/undepend", json!({})),
+        ("/api/v1/rank/case/shared-famille", json!({"position": 1})),
+        ("/api/v1/cases/shared-famille/unschedule", json!({})),
+    ] {
+        let (st, v) = h.post(uri, &t, body).await;
+        assert_eq!(st, StatusCode::OK, "{uri}: {v}");
+    }
+    let (st, v) = h
+        .post(
+            "/api/v1/next",
+            &h.hermes_token,
+            json!({"session": "s1", "lane": "liv"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["job"]["case"]["id"], "h1");
+
+    let pe_ev = read_sse_events(&mut pe, Duration::from_millis(1500)).await;
+    let sv_ev = read_sse_events(&mut sv, Duration::from_millis(1500)).await;
+    let kinds =
+        |evs: &[(String, Value)]| -> Vec<String> { evs.iter().map(|(k, _)| k.clone()).collect() };
+    let ents = |evs: &[(String, Value)]| -> Vec<String> {
+        evs.iter()
+            .map(|(_, d)| d["entity_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Pierre-Emil hears about every change, including the private case.
+    assert_eq!(
+        &kinds(&pe_ev)[..6],
+        [
+            "case.scheduled",
+            "case.scheduled",
+            "case.dependency_added",
+            "case.dependency_removed",
+            "case.ranked",
+            "case.scheduled"
+        ]
+    );
+    assert_eq!(ents(&pe_ev)[0], "pe-private");
+    assert!(
+        pe_ev[6..]
+            .iter()
+            .any(|(k, d)| k == "case.claimed" && d["entity_id"] == "h1"),
+        "`next` publishes the claim: {pe_ev:?}"
+    );
+    // Solveig hears about the shared case only: no event about pe-private, none naming it.
+    assert_eq!(
+        &kinds(&sv_ev)[..5],
+        [
+            "case.scheduled",
+            "case.dependency_added",
+            "case.dependency_removed",
+            "case.ranked",
+            "case.scheduled"
+        ]
+    );
+    assert!(
+        ents(&sv_ev)[..5].iter().all(|e| e == "shared-famille"),
+        "{sv_ev:?}"
+    );
+    assert!(
+        sv_ev
+            .iter()
+            .any(|(k, d)| k == "case.claimed" && d["entity_id"] == "h1"),
+        "the shared claimed case is visible to her"
+    );
+    let sv_all = serde_json::to_string(&sv_ev).unwrap();
+    assert!(!sv_all.contains("pe-private"), "{sv_all}");
+    assert!(!sv_all.contains("pe-client"), "{sv_all}");
+    // ...whereas Pierre-Emil's copy of the same events carries the ids.
+    let pe_dep_add = &pe_ev[2].1["payload"];
+    assert_eq!(pe_dep_add["depends_on"], "pe-client");
+    assert_eq!(sv_ev[1].1["payload"].get("depends_on"), None);
+    assert_eq!(sv_ev[2].1["payload"]["depends_on"], json!([]));
+    let pe_ranked = &pe_ev[4].1["payload"]["renumbered"];
+    assert_eq!(pe_ranked[0]["id"], "pe-private");
+    assert_eq!(sv_ev[3].1["payload"]["renumbered"], json!([]));
+}
+
+#[tokio::test]
+async fn rank_never_names_cases_the_caller_cannot_see() {
+    let h = harness();
+    // Same lane/group: Pierre-Emil's private case sits at rank 1, Solveig's shared one at 2.
+    h.case(
+        "pe-secret-client-x",
+        "famille",
+        "pierre-emil",
+        "private",
+        "pierre-emil",
+    );
+    h.case("sv-shared", "famille", "solveig", "shared", "solveig");
+    for (id, rank) in [("pe-secret-client-x", 1), ("sv-shared", 2)] {
+        h.sql
+            .execute(
+                "UPDATE cases SET rank = ?1 WHERE id = ?2",
+                params![rank, id],
+            )
+            .unwrap();
+    }
+    let mut pe = subscribe(&h, &h.pe_token).await;
+    let (st, v) = h
+        .post(
+            "/api/v1/rank/case/sv-shared",
+            &h.solveig_token,
+            json!({"position": 1}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["to"], 1);
+    assert!(
+        !v.to_string().contains("pe-secret-client-x"),
+        "response leaked a hidden case id: {v}"
+    );
+    assert_eq!(v["renumbered"], json!([]));
+    // Ranks are global per lane (documented in the contract): the hidden case was renumbered.
+    let rank: i64 = h
+        .sql
+        .query_row(
+            "SELECT rank FROM cases WHERE id = 'pe-secret-client-x'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rank, 2);
+    // The recorded event (what is stored and published) doesn't name it either.
+    let stored: String = h
+        .sql
+        .query_row(
+            "SELECT payload_json FROM events WHERE event_kind = 'case.ranked'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!stored.contains("pe-secret-client-x"), "{stored}");
+    // Pierre-Emil sees both (and so does his own SSE copy: the case is his to see).
+    let pe_ev = read_sse_events(&mut pe, Duration::from_millis(800)).await;
+    assert!(
+        pe_ev.iter().all(|(_, d)| d["entity_id"] == "sv-shared"),
+        "{pe_ev:?}"
+    );
+
+    // Projects: same rule.
+    for (id, owner, vis, org, rank) in [
+        ("p-secret", "pierre-emil", "private", "famille", 1),
+        ("p-shared", "solveig", "shared", "famille", 2),
+    ] {
+        h.sql
+            .execute(
+                "INSERT INTO projects (id, title, status, owner_id, visibility, org_id, rank, created_at, updated_at)
+                 VALUES (?1, ?1, 'active', ?2, ?3, ?4, ?5, '2026-12-01', '2026-12-01')",
+                params![id, owner, vis, org, rank],
+            )
+            .unwrap();
+    }
+    let (st, v) = h
+        .post(
+            "/api/v1/rank/project/p-shared",
+            &h.solveig_token,
+            json!({"position": 1}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["changed"], true);
+    assert!(!v.to_string().contains("p-secret"), "{v}");
+}
+
+#[tokio::test]
+async fn summary_doc_health_only_counts_documents_the_viewer_may_see() {
+    let h = harness();
+    h.case(
+        "open-case",
+        "famille",
+        "pierre-emil",
+        "shared",
+        "pierre-emil",
+    );
+    h.case(
+        "secret-case",
+        "famille",
+        "pierre-emil",
+        "private",
+        "pierre-emil",
+    );
+    for (title, case) in [("Delat", "open-case"), ("Hemligt", "secret-case")] {
+        let (st, v) = h
+            .post(
+                "/api/v1/documents",
+                &h.pe_token,
+                json!({"title": title, "file_path": format!("/nonexistent/{title}.md"), "case_id": case}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+    let (_, pe) = h.get("/api/v1/summary", &h.pe_token).await;
+    let (_, sv) = h.get("/api/v1/summary", &h.solveig_token).await;
+    assert_eq!(pe["doc_health"]["total"], 2);
+    assert_eq!(
+        sv["doc_health"]["total"], 1,
+        "the document on Pierre-Emil's private case must not be counted: {}",
+        sv["doc_health"]
+    );
+}
+
 #[tokio::test]
 async fn hermes_bridge_endpoints_are_off_on_the_server() {
     let h = harness();

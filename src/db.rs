@@ -896,6 +896,37 @@ impl Database {
         false
     }
 
+    /// Highest event id so far (0 when none). Pair with [`Self::events_after`] to find out which
+    /// events a single operation recorded, so the REST layer can publish them over SSE.
+    pub fn last_event_id(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+    }
+
+    /// Events recorded by `actor_id` with id > `after`, oldest first.
+    pub fn events_after(&self, after: i64, actor_id: &str) -> Result<Vec<EventRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, actor_id, event_kind, entity_type, entity_id, payload_json, created_at
+             FROM events WHERE id > ?1 AND actor_id = ?2 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![after, actor_id], |r| {
+                let payload: String = r.get(5)?;
+                Ok(EventRecord {
+                    id: r.get(0)?,
+                    actor_id: r.get(1)?,
+                    event_kind: r.get(2)?,
+                    entity_type: r.get(3)?,
+                    entity_id: r.get(4)?,
+                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn record_event(
         &self,
         actor_id: &str,
