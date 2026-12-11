@@ -432,6 +432,9 @@ fn unsupported_command_errors_without_local_write() {
         vec!["import-vault"],
         vec!["ooda", "scan"],
         vec!["token", "create", "--for-actor", "pierre-emil"],
+        // These two used to return before client mode was checked and wrote locally.
+        vec!["mcp"],
+        vec!["serve", "--bind", "127.0.0.1:0"],
     ] {
         let out = run_remote_raw(&server, &fallback, &cmd);
         assert!(
@@ -452,6 +455,86 @@ fn unsupported_command_errors_without_local_write() {
         !fallback.exists(),
         "an unsupported client-mode command silently created the local database"
     );
+}
+
+/// A client-mode `koherent` run with an explicit actor via the given channel.
+fn run_remote_actor(
+    server: &Server,
+    fallback_db: &Path,
+    via_env: bool,
+    actor: &str,
+    args: &[&str],
+) -> std::process::Output {
+    let mut cmd = Command::new(BIN);
+    cmd.env("KOHERENT_URL", server.url())
+        .env("KOHERENT_TOKEN", &server.token)
+        .env("KOHERENT_DB", fallback_db)
+        .env_remove("KOHERENT_ACTOR")
+        .env_remove("KOHERENT_TOKEN_FILE")
+        .arg("--json");
+    if via_env {
+        cmd.env("KOHERENT_ACTOR", actor);
+    } else {
+        cmd.args(["--actor", actor]);
+    }
+    cmd.args(args).output().unwrap()
+}
+
+#[test]
+fn explicit_actor_mismatch_is_refused_without_server_write() {
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("remote/koherent.db");
+    let fallback = tmp.path().join("fallback/koherent.db");
+    let token = make_db(&remote, &seed_fixture); // token belongs to pierre-emil
+    let server = start_server(&remote, free_port(), &token);
+
+    for via_env in [false, true] {
+        let out = run_remote_actor(
+            &server,
+            &fallback,
+            via_env,
+            "solveig",
+            &["add", "Ska aldrig skapas"],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "mismatching actor (via_env={via_env}) must exit 2, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("solveig") && stderr.contains("pierre-emil"),
+            "message should name both actors, got: {stderr}"
+        );
+        let out = run_remote_actor(&server, &fallback, via_env, "hermes", &["summary"]);
+        assert_eq!(out.status.code(), Some(2), "summary as another actor");
+    }
+    // Nothing was written on the server and nothing locally.
+    let cases = run_remote(&server, &fallback, &["cases", "--all"]);
+    assert!(
+        !cases.to_string().contains("Ska aldrig skapas"),
+        "the refused `add` reached the server: {cases}"
+    );
+    assert!(!fallback.exists(), "a refused command created a local database");
+}
+
+#[test]
+fn explicit_actor_matching_token_works() {
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("remote/koherent.db");
+    let fallback = tmp.path().join("fallback/koherent.db");
+    let token = make_db(&remote, &seed_fixture);
+    let server = start_server(&remote, free_port(), &token);
+
+    for via_env in [false, true] {
+        let out = run_remote_actor(&server, &fallback, via_env, "pierre-emil", &["summary"]);
+        let v = parse_json(out, "summary with matching explicit actor");
+        assert_eq!(v["actor_id"], "pierre-emil");
+    }
+    // The default (no explicit actor) must not trip the check either.
+    let v = run_remote(&server, &fallback, &["summary"]);
+    assert_eq!(v["actor_id"], "pierre-emil");
+    assert!(!fallback.exists());
 }
 
 // ---------------------------------------------------------------------------

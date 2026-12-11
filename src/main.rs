@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use koherent::db::Database;
 use koherent::hermes1::default_hermes_kanban_db;
 use koherent::mcp::run_mcp_stdio;
@@ -682,9 +683,61 @@ enum StorageCommands {
     },
 }
 
+/// Client mode: an explicitly requested actor must be the one the token belongs to.
+fn check_actor_matches_token(cfg: &koherent::client::RemoteConfig, wanted: &str) -> Result<()> {
+    let actual = koherent::watch::resolve_actor(cfg)?;
+    if actual != wanted {
+        return Err(koherent::client::ClientError::Config(format!(
+            "--actor {wanted} matchar inte tokenens actor {actual} (klientläge: actorn kommer alltid från token)"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // An explicit `--actor` / `KOHERENT_ACTOR` (not the built-in default) must match the token's
+    // actor in client mode (E10a.1): otherwise it would be silently ignored.
+    let actor_explicit = matches!(
+        matches.value_source("actor"),
+        Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+    );
+
+    // E10b: client mode. `KOHERENT_URL` routes the everyday commands over REST; `watch` only
+    // exists in client mode. Without `KOHERENT_URL` nothing below changes (local SQLite).
+    // Resolved first so that no command (mcp/serve included) can write locally in client mode.
+    let remote = match koherent::client::RemoteConfig::from_env() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("koherent: {e}");
+            std::process::exit(e.exit_code() as i32);
+        }
+    };
+
+    if let Some(cfg) = &remote {
+        let refused = match &cli.command {
+            Commands::Mcp => Some("mcp"),
+            Commands::Serve { .. } => Some("serve"),
+            _ => None,
+        };
+        if let Some(name) = refused {
+            let e = koherent::client::ClientError::unsupported(name);
+            eprintln!("koherent: {e}");
+            std::process::exit(e.exit_code() as i32);
+        }
+        if actor_explicit {
+            if let Err(e) = check_actor_matches_token(cfg, &cli.actor) {
+                let code = e
+                    .downcast_ref::<koherent::client::ClientError>()
+                    .map_or(1, |c| c.exit_code() as i32);
+                eprintln!("koherent: {e:#}");
+                std::process::exit(code);
+            }
+        }
+    }
 
     if matches!(cli.command, Commands::Mcp) {
         return run_mcp_stdio(&cli.db, &cli.actor).await;
@@ -721,16 +774,6 @@ async fn main() -> Result<()> {
         axum::serve(listener, app).await?;
         return Ok(());
     }
-
-    // E10b: client mode. `KOHERENT_URL` routes the everyday commands over REST; `watch` only
-    // exists in client mode. Without `KOHERENT_URL` nothing below changes (local SQLite).
-    let remote = match koherent::client::RemoteConfig::from_env() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("koherent: {e}");
-            std::process::exit(e.exit_code() as i32);
-        }
-    };
 
     if let Commands::Watch { out_dir, once } = cli.command {
         let Some(cfg) = remote else {
