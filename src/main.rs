@@ -5,7 +5,8 @@ use koherent::hermes1::default_hermes_kanban_db;
 use koherent::mcp::run_mcp_stdio;
 use koherent::migrate::default_archive_dir;
 use koherent::models::{
-    AgentState, CaseFilter, NewCase, NewNotification, Priority, Status, Visibility,
+    AgentState, Case, CaseFilter, NewCase, NewNotification, Priority, Status, SummaryPayload, Task,
+    Visibility,
 };
 use koherent::ooda::NewDocument;
 use koherent::queue::{Lane, QueueFilter, QueueReport, StateFilter, UndependTarget};
@@ -292,6 +293,17 @@ enum Commands {
         #[arg(long)]
         allow_local_dev: Option<String>,
     },
+
+    /// Client mode only: follow the server's event stream and keep bar-<actor>.json +
+    /// calendar-<actor>.ics current (requires KOHERENT_URL + token). Runs until stopped.
+    Watch {
+        /// Output directory (default: the same dir koherent.db would live in)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Refresh once and exit (for tests / cron)
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -359,6 +371,118 @@ fn print_queue_text(rep: &QueueReport) {
         t.beroende,
         rep.today
     );
+}
+
+/// Text rendering for `summary` (shared by local and client mode so output is identical).
+fn print_summary_text(s: &SummaryPayload) {
+    println!("=== Koherent Summary ({}) ===", s.actor_id);
+    if let Some(ref nc) = s.now_case {
+        println!("NOW: [{}] {} ({})", nc.priority, nc.title, nc.id);
+        for t in &s.now_case_tasks {
+            let box_ch = if t.done { "x" } else { " " };
+            println!("   - [{box_ch}] {} ({})", t.title, t.id);
+        }
+    } else {
+        println!("NOW: (none selected — use `koherent now <case_id>`)");
+    }
+    println!(
+        "Open cases: {} | Human gates: {} | Agent runs: {} | Docs: {} fresh / {} stale / {} missing",
+        s.open_cases_count,
+        s.human_gates.len(),
+        s.active_agent_runs.len(),
+        s.doc_health.fresh,
+        s.doc_health.stale,
+        s.doc_health.missing
+    );
+    for l in &s.queue {
+        println!(
+            "Kö {}: {} redo | {} schemalagda | {} beroende",
+            l.lane, l.ready_count, l.scheduled_count, l.dependent_count
+        );
+        for (i, it) in l.top_ready.iter().enumerate() {
+            println!("  {}. [{}] {} ({})", i + 1, it.priority, it.title, it.id);
+        }
+        for it in &l.waking_today {
+            println!("  ⏰ vaknar i dag: {} ({})", it.title, it.id);
+        }
+    }
+    for g in &s.human_gates {
+        println!(
+            "  ! GATE [{}]: {}",
+            g.id,
+            g.gate_prompt.as_deref().unwrap_or(&g.status_detail)
+        );
+    }
+    if !s.upcoming_meetings.is_empty() {
+        println!("Meetings (today + tomorrow):");
+        for ev in &s.upcoming_meetings {
+            let when = if ev.all_day {
+                format!("{} (all day)", ev.start_at)
+            } else {
+                let fmt = |raw: &str| {
+                    koherent::db::parse_calendar_instant(raw)
+                        .map(|d| {
+                            d.with_timezone(&chrono::Local)
+                                .format("%a %d %b %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| raw.to_string())
+                };
+                let end = koherent::db::parse_calendar_instant(&ev.end_at)
+                    .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                    .unwrap_or_default();
+                format!("{}–{}", fmt(&ev.start_at), end)
+            };
+            let loc = if ev.location.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" @ {}", ev.location.trim())
+            };
+            println!("  • {when}  {}{loc}", ev.title);
+        }
+    }
+}
+
+fn print_cases_text(cases: &[Case]) {
+    for c in cases {
+        let now_mark = if c.is_now { "★ " } else { "  " };
+        println!(
+            "{now_mark}[{:<8}] {:<7} @{:<11} {} ({})",
+            c.priority.as_str(),
+            c.status.as_str(),
+            c.assignee_id,
+            c.title,
+            c.id
+        );
+    }
+    println!("Total: {}", cases.len());
+}
+
+fn print_show_text(c: &Case, tasks: &[Task]) {
+    println!("# {} ({})", c.title, c.id);
+    println!(
+        "Status: {} {} | Priority: {} | Assignee: {} | Agent: {}",
+        c.status,
+        if c.status_detail.is_empty() {
+            String::new()
+        } else {
+            format!("— {}", c.status_detail)
+        },
+        c.priority,
+        c.assignee_id,
+        c.agent_state.as_str()
+    );
+    if !tasks.is_empty() {
+        println!("\nTasks:");
+        for t in tasks {
+            println!(
+                "  - [{}] {} ({})",
+                if t.done { "x" } else { " " },
+                t.title,
+                t.id
+            );
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -598,6 +722,44 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // E10b: client mode. `KOHERENT_URL` routes the everyday commands over REST; `watch` only
+    // exists in client mode. Without `KOHERENT_URL` nothing below changes (local SQLite).
+    let remote = match koherent::client::RemoteConfig::from_env() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("koherent: {e}");
+            std::process::exit(e.exit_code() as i32);
+        }
+    };
+
+    if let Commands::Watch { out_dir, once } = cli.command {
+        let Some(cfg) = remote else {
+            eprintln!(
+                "koherent: 'watch' kräver klientläge — sätt KOHERENT_URL (+ token) till servern"
+            );
+            std::process::exit(koherent::client::EXIT_UNSUPPORTED as i32);
+        };
+        if let Err(e) = run_watch(cfg, out_dir, once, cli.json).await {
+            let code = e
+                .downcast_ref::<koherent::client::ClientError>()
+                .map_or(1, |c| c.exit_code() as i32);
+            eprintln!("koherent watch: {e:#}");
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
+    if let Some(cfg) = remote {
+        if let Err(e) = run_client(&cfg, cli.json, cli.command) {
+            let code = e
+                .downcast_ref::<koherent::client::ClientError>()
+                .map_or(1, |c| c.exit_code() as i32);
+            eprintln!("koherent: {e:#}");
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     let db = Database::open(&cli.db)?;
     db.ensure_actor(&cli.actor, "human", &cli.actor)?;
     let actor = db
@@ -610,74 +772,7 @@ async fn main() -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&s)?);
             } else {
-                println!("=== Koherent Summary ({}) ===", s.actor_id);
-                if let Some(ref nc) = s.now_case {
-                    println!("NOW: [{}] {} ({})", nc.priority, nc.title, nc.id);
-                    for t in &s.now_case_tasks {
-                        let box_ch = if t.done { "x" } else { " " };
-                        println!("   - [{box_ch}] {} ({})", t.title, t.id);
-                    }
-                } else {
-                    println!("NOW: (none selected — use `koherent now <case_id>`)");
-                }
-                println!(
-                    "Open cases: {} | Human gates: {} | Agent runs: {} | Docs: {} fresh / {} stale / {} missing",
-                    s.open_cases_count,
-                    s.human_gates.len(),
-                    s.active_agent_runs.len(),
-                    s.doc_health.fresh,
-                    s.doc_health.stale,
-                    s.doc_health.missing
-                );
-                for l in &s.queue {
-                    println!(
-                        "Kö {}: {} redo | {} schemalagda | {} beroende",
-                        l.lane, l.ready_count, l.scheduled_count, l.dependent_count
-                    );
-                    for (i, it) in l.top_ready.iter().enumerate() {
-                        println!("  {}. [{}] {} ({})", i + 1, it.priority, it.title, it.id);
-                    }
-                    for it in &l.waking_today {
-                        println!("  ⏰ vaknar i dag: {} ({})", it.title, it.id);
-                    }
-                }
-                for g in &s.human_gates {
-                    println!(
-                        "  ! GATE [{}]: {}",
-                        g.id,
-                        g.gate_prompt.as_deref().unwrap_or(&g.status_detail)
-                    );
-                }
-                if !s.upcoming_meetings.is_empty() {
-                    println!("Meetings (today + tomorrow):");
-                    for ev in &s.upcoming_meetings {
-                        let when = if ev.all_day {
-                            format!("{} (all day)", ev.start_at)
-                        } else {
-                            let fmt = |raw: &str| {
-                                koherent::db::parse_calendar_instant(raw)
-                                    .map(|d| {
-                                        d.with_timezone(&chrono::Local)
-                                            .format("%a %d %b %H:%M")
-                                            .to_string()
-                                    })
-                                    .unwrap_or_else(|| raw.to_string())
-                            };
-                            let end = koherent::db::parse_calendar_instant(&ev.end_at)
-                                .map(|d| {
-                                    d.with_timezone(&chrono::Local).format("%H:%M").to_string()
-                                })
-                                .unwrap_or_default();
-                            format!("{}–{}", fmt(&ev.start_at), end)
-                        };
-                        let loc = if ev.location.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!(" @ {}", ev.location.trim())
-                        };
-                        println!("  • {when}  {}{loc}", ev.title);
-                    }
-                }
+                print_summary_text(&s);
             }
         }
         Commands::Cases {
@@ -700,18 +795,7 @@ async fn main() -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&cases)?);
             } else {
-                for c in &cases {
-                    let now_mark = if c.is_now { "★ " } else { "  " };
-                    println!(
-                        "{now_mark}[{:<8}] {:<7} @{:<11} {} ({})",
-                        c.priority.as_str(),
-                        c.status.as_str(),
-                        c.assignee_id,
-                        c.title,
-                        c.id
-                    );
-                }
-                println!("Total: {}", cases.len());
+                print_cases_text(&cases);
             }
         }
         Commands::Show { case_id } => {
@@ -726,30 +810,7 @@ async fn main() -> Result<()> {
                     }))?
                 );
             } else {
-                println!("# {} ({})", c.title, c.id);
-                println!(
-                    "Status: {} {} | Priority: {} | Assignee: {} | Agent: {}",
-                    c.status,
-                    if c.status_detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("— {}", c.status_detail)
-                    },
-                    c.priority,
-                    c.assignee_id,
-                    c.agent_state.as_str()
-                );
-                if !tasks.is_empty() {
-                    println!("\nTasks:");
-                    for t in &tasks {
-                        println!(
-                            "  - [{}] {} ({})",
-                            if t.done { "x" } else { " " },
-                            t.title,
-                            t.id
-                        );
-                    }
-                }
+                print_show_text(&c, &tasks);
             }
         }
         Commands::Add {
@@ -1463,8 +1524,562 @@ async fn main() -> Result<()> {
                 }
             }
         },
-        Commands::Mcp | Commands::Serve { .. } => unreachable!(),
+        Commands::Mcp | Commands::Serve { .. } | Commands::Watch { .. } => unreachable!(),
     }
 
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// E10b client mode: `KOHERENT_URL` routes everyday commands over REST.
+// Each arm mirrors the exact serialization the local arm uses, so `--json` is
+// byte-for-byte identical (aside from timestamps/generated ids) and text output
+// matches too. Commands that would write locally are refused, never silent.
+// ---------------------------------------------------------------------------
+
+fn pretty<T: serde::Serialize>(v: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+/// Compact print of a server Value with `ok` kept (mirrors a local `json!({...})` line).
+fn compact(v: &serde_json::Value) {
+    println!("{v}");
+}
+
+fn qs(pairs: &[(&str, Option<String>)]) -> String {
+    let mut parts = Vec::new();
+    for (k, v) in pairs {
+        if let Some(val) = v {
+            parts.push(format!("{k}={}", koherent::client::seg(val)));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    }
+}
+
+fn run_client(
+    cfg: &koherent::client::RemoteConfig,
+    as_json: bool,
+    command: Commands,
+) -> Result<()> {
+    use koherent::client::{ClientError, field, seg, whole};
+    use koherent::db::CalendarEvent;
+    use koherent::models::{Document, NotificationRecord, OrgRecord};
+    use koherent::queue::RankOutcome;
+    use serde_json::{Value, json};
+
+    match command {
+        Commands::Summary => {
+            let v = cfg.get("/api/v1/summary")?;
+            let s: SummaryPayload = whole(&v)?;
+            if as_json {
+                pretty(&s)?;
+            } else {
+                print_summary_text(&s);
+            }
+        }
+        Commands::Cases {
+            status,
+            assignee,
+            project,
+            agent_state,
+            all,
+        } => {
+            let query = qs(&[
+                ("status", status.map(|s| s.as_str().to_string())),
+                ("assignee", assignee),
+                ("project_id", project),
+                ("agent_state", agent_state.map(|s| s.as_str().to_string())),
+                ("include_closed", all.then(|| "true".to_string())),
+            ]);
+            let v = cfg.get(&format!("/api/v1/cases{query}"))?;
+            let cases: Vec<Case> = field(&v, "cases")?;
+            if as_json {
+                pretty(&cases)?;
+            } else {
+                print_cases_text(&cases);
+            }
+        }
+        Commands::Show { case_id } => {
+            let v = cfg.get(&format!("/api/v1/cases/{}", seg(&case_id)))?;
+            if as_json {
+                pretty(&json!({ "case": v.get("case"), "tasks": v.get("tasks") }))?;
+            } else {
+                let c: Case = field(&v, "case")?;
+                let tasks: Vec<Task> = field(&v, "tasks")?;
+                print_show_text(&c, &tasks);
+            }
+        }
+        Commands::Add {
+            title,
+            project,
+            pillar,
+            priority,
+            assignee,
+            visibility,
+            workflow,
+            planned_start,
+            planned_end,
+            due,
+            minutes,
+            body,
+        } => {
+            let req = json!({
+                "title": title,
+                "project_id": project,
+                "pillar_id": pillar,
+                "priority": priority,
+                "assignee_id": assignee,
+                "visibility": visibility,
+                "workflow_ref": workflow,
+                "planned_start": planned_start,
+                "planned_end": planned_end,
+                "due_at": due,
+                "estimated_minutes": minutes,
+                "body_md": body,
+            });
+            let v = cfg.post("/api/v1/cases", &req)?;
+            let c: Case = field(&v, "case")?;
+            if as_json {
+                pretty(&c)?;
+            } else {
+                println!("Created case {} ({})", c.id, c.title);
+            }
+        }
+        Commands::Now { case_id } => {
+            let v = cfg.call("POST", &format!("/api/v1/cases/{}/now", seg(&case_id)), None)?;
+            let c: Case = field(&v, "case")?;
+            if as_json {
+                pretty(&c)?;
+            } else {
+                println!("NOW focus set to: {} ({})", c.title, c.id);
+            }
+        }
+        Commands::Claim { case_id, session } => {
+            let req = json!({ "session_id": session });
+            let v = cfg.post(&format!("/api/v1/cases/{}/claim", seg(&case_id)), &req)?;
+            let c: Case = field(&v, "case")?;
+            if as_json {
+                pretty(&c)?;
+            } else {
+                println!("Claimed case {} for session {}", c.id, session);
+            }
+        }
+        Commands::Gate {
+            case_id,
+            prompt,
+            human,
+        } => {
+            let req = json!({ "prompt": prompt, "target_human": human });
+            let v = cfg.post(&format!("/api/v1/cases/{}/gate", seg(&case_id)), &req)?;
+            let c: Case = field(&v, "case")?;
+            if as_json {
+                pretty(&c)?;
+            } else {
+                println!(
+                    "Opened human gate on {} -> @{}: {}",
+                    c.id, c.assignee_id, prompt
+                );
+            }
+        }
+        Commands::ResolveGate {
+            case_id,
+            decision,
+            next_assignee,
+        } => {
+            let req = json!({ "decision": decision, "next_assignee": next_assignee });
+            let v = cfg.post(&format!("/api/v1/cases/{}/resolve-gate", seg(&case_id)), &req)?;
+            let c: Case = field(&v, "case")?;
+            if as_json {
+                pretty(&c)?;
+            } else {
+                println!("Resolved gate on {} -> @{}", c.id, c.assignee_id);
+            }
+        }
+        Commands::Close { case_id, outcome } => {
+            let req = json!({ "outcome": outcome });
+            let v = cfg.post(&format!("/api/v1/cases/{}/close", seg(&case_id)), &req)?;
+            let c: Case = field(&v, "case")?;
+            if as_json {
+                pretty(&c)?;
+            } else {
+                println!("Closed case {}: {}", c.id, outcome);
+            }
+        }
+        Commands::Task { action } => match action {
+            TaskCommands::Add {
+                case_id,
+                title,
+                assignee,
+            } => {
+                let req = json!({ "title": title, "assignee_id": assignee });
+                let v = cfg.post(&format!("/api/v1/cases/{}/tasks", seg(&case_id)), &req)?;
+                let t: Task = field(&v, "task")?;
+                if as_json {
+                    pretty(&t)?;
+                } else {
+                    println!("Added task {} to {}", t.id, case_id);
+                }
+            }
+            TaskCommands::Toggle { task_id } => {
+                let v =
+                    cfg.call("POST", &format!("/api/v1/tasks/{}/toggle", seg(&task_id)), None)?;
+                let t: Task = field(&v, "task")?;
+                if as_json {
+                    pretty(&t)?;
+                } else {
+                    println!("[{}] {} ({})", if t.done { "x" } else { " " }, t.title, t.id);
+                }
+            }
+        },
+        Commands::Doc { action } => match action {
+            DocCommands::List { project } => {
+                let query = qs(&[("project_id", project)]);
+                let v = cfg.get(&format!("/api/v1/documents{query}"))?;
+                let docs: Vec<Document> = field(&v, "documents")?;
+                if as_json {
+                    pretty(&docs)?;
+                } else {
+                    for d in &docs {
+                        println!(
+                            "[{:<7}] {:<28} {} ({})",
+                            d.freshness_state.as_str(),
+                            d.id,
+                            d.title,
+                            d.file_path
+                        );
+                    }
+                }
+            }
+            DocCommands::Register { .. } => {
+                return Err(ClientError::unsupported("doc register").into());
+            }
+            DocCommands::Depend { .. } => {
+                return Err(ClientError::unsupported("doc depend").into());
+            }
+            DocCommands::Verify { .. } => {
+                return Err(ClientError::unsupported("doc verify").into());
+            }
+        },
+        Commands::Queue { lane, state, limit } => {
+            let query = qs(&[
+                ("lane", lane.map(|l| l.as_str().to_string())),
+                ("state", Some(state.as_str().to_string())),
+                ("limit", limit.map(|n| n.to_string())),
+            ]);
+            let v = cfg.get(&format!("/api/v1/queue{query}"))?;
+            let rep: QueueReport = whole(&v)?;
+            if as_json {
+                pretty(&rep)?;
+            } else {
+                print_queue_text(&rep);
+            }
+        }
+        Commands::Rank { action } => {
+            let (path, position) = match action {
+                RankCommands::Project { id, position } => {
+                    (format!("/api/v1/rank/project/{}", seg(&id)), position)
+                }
+                RankCommands::Case { id, position } => {
+                    (format!("/api/v1/rank/case/{}", seg(&id)), position)
+                }
+            };
+            let v = cfg.post(&path, &json!({ "position": position }))?;
+            let out: RankOutcome = whole(&v)?;
+            if as_json {
+                pretty(&out)?;
+            } else if out.changed {
+                let scope = match &out.project_id {
+                    Some(pid) => format!("project {pid}"),
+                    None => out.lane.to_string(),
+                };
+                println!(
+                    "Ranked {} {} -> #{} in {} ({} others renumbered)",
+                    out.entity,
+                    out.id,
+                    out.to,
+                    scope,
+                    out.renumbered.len()
+                );
+            } else {
+                println!(
+                    "{} {} already at #{} — nothing changed",
+                    out.entity, out.id, out.to
+                );
+            }
+        }
+        Commands::Depend {
+            case_id,
+            on,
+            on_person,
+        } => {
+            let req = match (&on, &on_person) {
+                (Some(dep), None) => json!({ "on": dep }),
+                (None, Some(who)) => json!({ "on_person": who }),
+                _ => anyhow::bail!("use exactly one of --on <case> or --on-person <slug>"),
+            };
+            let v = cfg.post(&format!("/api/v1/cases/{}/depend", seg(&case_id)), &req)?;
+            if as_json {
+                compact(&v);
+            } else {
+                let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+                let target = v.get("target").and_then(Value::as_str).unwrap_or("");
+                let added = v.get("added").and_then(Value::as_bool).unwrap_or(false);
+                if added {
+                    println!("{case_id} now waits on {kind} {target}");
+                } else {
+                    println!("{case_id} already waits on {kind} {target} — nothing changed");
+                }
+            }
+        }
+        Commands::Undepend {
+            case_id,
+            on,
+            person,
+        } => {
+            let req = json!({ "on": on, "person": person });
+            let v = cfg.post(&format!("/api/v1/cases/{}/undepend", seg(&case_id)), &req)?;
+            if as_json {
+                compact(&v);
+            } else {
+                println!("Removed dependency from {case_id}");
+            }
+        }
+        Commands::Schedule {
+            case_id,
+            not_before,
+        } => {
+            let req = json!({ "not_before": not_before });
+            let v = cfg.post(&format!("/api/v1/cases/{}/schedule", seg(&case_id)), &req)?;
+            if as_json {
+                compact(&v);
+            } else {
+                println!("{case_id} not before {not_before}");
+            }
+        }
+        Commands::Unschedule { case_id } => {
+            let v = cfg.call(
+                "POST",
+                &format!("/api/v1/cases/{}/unschedule", seg(&case_id)),
+                None,
+            )?;
+            if as_json {
+                compact(&v);
+            } else {
+                println!("{case_id} is no longer scheduled");
+            }
+        }
+        Commands::Next { session, lane } => {
+            let req = json!({ "session": session, "lane": lane });
+            let v = cfg.post("/api/v1/next", &req)?;
+            let job = v.get("job").cloned().unwrap_or(Value::Null);
+            if as_json {
+                pretty(&json!({ "job": job }))?;
+            } else if job.is_null() {
+                let me = cfg.get("/api/v1/auth/me").ok();
+                let actor_id = me
+                    .as_ref()
+                    .and_then(|m| m.get("actor"))
+                    .and_then(|a| a.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                println!("No queued jobs for @{actor_id}");
+            } else {
+                pretty(&job)?;
+            }
+        }
+        Commands::Notify {
+            title,
+            body,
+            to,
+            urgency,
+            glyph,
+            sticky,
+            case,
+            action,
+            replace_key,
+        } => {
+            let req = json!({
+                "title": title,
+                "body": body,
+                "recipient_id": to,
+                "urgency": urgency,
+                "glyph": glyph,
+                "sticky": sticky,
+                "case_id": case,
+                "action_kind": action,
+                "replace_key": replace_key,
+            });
+            let v = cfg.post("/api/v1/notify", &req)?;
+            let notif: NotificationRecord = field(&v, "notification")?;
+            if as_json {
+                pretty(&notif)?;
+            } else {
+                println!(
+                    "Sent [{}] notification {} -> @{}: {}",
+                    notif.urgency, notif.id, notif.recipient_id, notif.title
+                );
+            }
+        }
+        Commands::Notifications { action } => match action {
+            NotificationCommands::List => {
+                let v = cfg.get("/api/v1/notifications")?;
+                let list: Vec<NotificationRecord> = field(&v, "notifications")?;
+                if as_json {
+                    pretty(&list)?;
+                } else {
+                    for n in &list {
+                        println!("[{}] {} — {} ({})", n.urgency, n.title, n.body, n.id);
+                    }
+                }
+            }
+            NotificationCommands::AckDesktop { notification_id } => {
+                cfg.call(
+                    "POST",
+                    &format!("/api/v1/notifications/{}/ack-desktop", seg(&notification_id)),
+                    None,
+                )?;
+                if as_json {
+                    println!("{}", json!({ "ok": true }));
+                }
+            }
+            NotificationCommands::Dismiss { id_or_all } => {
+                cfg.call(
+                    "POST",
+                    &format!("/api/v1/notifications/{}/dismiss", seg(&id_or_all)),
+                    None,
+                )?;
+                if as_json {
+                    println!("{}", json!({ "ok": true }));
+                } else {
+                    println!("Dismissed {id_or_all}");
+                }
+            }
+        },
+        Commands::Org { action } => match action {
+            OrgCommands::List => {
+                let v = cfg.get("/api/v1/orgs")?;
+                let orgs: Vec<OrgRecord> = field(&v, "orgs")?;
+                if as_json {
+                    pretty(&orgs)?;
+                } else {
+                    for o in &orgs {
+                        println!(
+                            "[{:8}] {:16} ({}/{}) members=[{}]",
+                            o.status,
+                            o.id,
+                            o.bucket,
+                            o.kind,
+                            o.members.join(", ")
+                        );
+                    }
+                }
+            }
+            OrgCommands::InitClient { .. } => {
+                return Err(ClientError::unsupported("org init-client").into());
+            }
+            OrgCommands::SetStatus { .. } => {
+                return Err(ClientError::unsupported("org set-status").into());
+            }
+        },
+        Commands::Gcal { action } => match action {
+            GcalCommands::List { days } => {
+                let query = qs(&[("days", Some(days.to_string()))]);
+                let v = cfg.get(&format!("/api/v1/gcal/events{query}"))?;
+                let events: Vec<CalendarEvent> = field(&v, "events")?;
+                if as_json {
+                    pretty(&events)?;
+                } else if events.is_empty() {
+                    println!("No synced Google Calendar events in the next {days} days.");
+                } else {
+                    for ev in &events {
+                        let loc = if ev.location.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" @ {}", ev.location)
+                        };
+                        println!("  {} -> {}  {}{}", ev.start_at, ev.end_at, ev.title, loc);
+                    }
+                }
+            }
+            GcalCommands::Sync { .. } => {
+                return Err(ClientError::unsupported("gcal sync").into());
+            }
+        },
+        Commands::ImportVault { .. } => {
+            return Err(ClientError::unsupported("import-vault").into());
+        }
+        Commands::MigrateVault { .. } => {
+            return Err(ClientError::unsupported("migrate-vault").into());
+        }
+        Commands::Ooda { .. } => return Err(ClientError::unsupported("ooda scan").into()),
+        Commands::Token { .. } => return Err(ClientError::unsupported("token create").into()),
+        Commands::Storage { .. } => return Err(ClientError::unsupported("storage").into()),
+        Commands::Hermes { .. } => return Err(ClientError::unsupported("hermes").into()),
+        Commands::Mcp => return Err(ClientError::unsupported("mcp").into()),
+        Commands::Serve { .. } => return Err(ClientError::unsupported("serve").into()),
+        Commands::Watch { .. } => unreachable!("watch is handled before run_client"),
+    }
+    Ok(())
+}
+
+/// Resolves the output directory for `watch` (default: dir of the local db path).
+fn watch_out_dir(explicit: Option<PathBuf>) -> PathBuf {
+    explicit.unwrap_or_else(|| {
+        default_db_path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    })
+}
+
+async fn run_watch(
+    cfg: koherent::client::RemoteConfig,
+    out_dir: Option<PathBuf>,
+    once: bool,
+    as_json: bool,
+) -> Result<()> {
+    use koherent::watch::{self, WatchOptions};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let out_dir = watch_out_dir(out_dir);
+    std::fs::create_dir_all(&out_dir)
+        .with_context(|| format!("kan inte skapa {}", out_dir.display()))?;
+
+    if once {
+        let actor = watch::resolve_actor(&cfg)?;
+        let rep = watch::sync_once(&cfg, &actor, &out_dir)?;
+        if as_json {
+            pretty(&serde_json::json!({
+                "ok": true,
+                "actor": actor,
+                "bar_changed": rep.bar_changed,
+                "ics_changed": rep.ics_changed,
+                "out_dir": out_dir,
+            }))?;
+        } else {
+            println!(
+                "watch: uppdaterade bar-{actor}.json ({}) och calendar-{actor}.ics ({}) i {}",
+                if rep.bar_changed { "ändrad" } else { "oförändrad" },
+                if rep.ics_changed { "ändrad" } else { "oförändrad" },
+                out_dir.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let opts = WatchOptions::new(out_dir);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_signal = stop.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        stop_signal.store(true, Ordering::Relaxed);
+    });
+    tokio::task::spawn_blocking(move || watch::run(&cfg, &opts, Some(stop))).await??;
     Ok(())
 }

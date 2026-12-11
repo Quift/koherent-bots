@@ -1,4 +1,5 @@
 pub mod caldav;
+pub mod client;
 pub mod db;
 pub mod gcal;
 pub mod hermes1;
@@ -14,4 +15,5 @@ pub mod server;
 pub mod storage;
 pub mod vault;
 pub mod visibility;
+pub mod watch;
 pub mod webapp;

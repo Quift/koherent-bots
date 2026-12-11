@@ -210,6 +210,8 @@ Oförändrad: appen anropar `koherent --json …`; i klientläge går det över 
 
 Se E10b-kortet: paritetstest per kommando, watch-test (ändring → ny bar-fil < 2 s, reconnect efter serveromstart), alla befintliga tester gröna utan `KOHERENT_URL`, build/test/clippy gröna.
 
+**Status 2026-12-11 (`wt/e10b-client-mode`):** uppfyllt. `src/client.rs` (HTTP/1.1 + SSE-klient, http-only, token aldrig i logg/fel, tokenfil kräver 0600), `src/watch.rs` (`koherent watch`, backoff 1→30 s, debounce 200 ms, atomiska skrivningar), dispatch i `src/main.rs::run_client`/`run_watch`, unit `deploy/koherent-watch.service`. Tester i `tests/e10b_client_mode.rs`: paritet lokal vs klientläge mot en live `koherent serve` för `summary`, `queue`, `cases`, `show`, `now`, `add`, `close`, `gate`, `resolve-gate`, `task toggle`, `rank`, `depend`, `schedule`, `next`, `notify`, `notifications list`, `gcal list` (tidsstämplar/genererade id:n bortskrapade); `watch --once` reproducerar `bar-<actor>.json` byte-för-byte mot `write_bar_snapshots`; en API-ändring når baren < 2 s och watchern återansluter efter serveromstart; icke-stödda kommandon ger exit 2 och skriver aldrig lokalt. Hela sviten grön (`cargo test --offline`), `cargo clippy --all-targets -- -D warnings` grön.
+
 ---
 
 # E10c — Hermes-bryggan över REST (byggs i `wt/e10c-…`)

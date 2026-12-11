@@ -104,6 +104,16 @@ pub enum StateFilter {
     Only(QueueState),
 }
 
+impl StateFilter {
+    /// The `--state` / `?state=` spelling (inverse of `FromStr`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "alla",
+            Self::Only(s) => s.as_str(),
+        }
+    }
+}
+
 impl FromStr for StateFilter {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {

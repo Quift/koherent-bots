@@ -114,6 +114,19 @@ koherent storage backup --watch ~/Documents/Pierre-Emil/products
 # Run HTTP/Webapp/CalDAV/SSE daemon or stdio MCP server
 koherent serve --bind 127.0.0.1:8787
 koherent --actor hermes mcp
+
+# Client mode (E10b): point the laptop CLI at the server. With KOHERENT_URL set, the everyday
+# commands (summary, queue, next, now, cases, show, add, close, gate/resolve-gate, task toggle,
+# rank, depend, schedule, notify, notifications, gcal list, …) go over REST instead of local
+# SQLite; unsupported commands fail with exit 2 and never write locally. Without KOHERENT_URL
+# nothing changes (local SQLite). Token: KOHERENT_TOKEN, KOHERENT_TOKEN_FILE, or ~/.config/koherent/token (0600).
+export KOHERENT_URL=http://192.168.1.247:8787 KOHERENT_TOKEN=koh_…
+koherent --json summary
+
+# koherent watch (E10b): follow the server's event stream and keep bar-<actor>.json +
+# calendar-<actor>.ics current (same format as local write_bar_snapshots). Unit: deploy/koherent-watch.service.
+koherent watch            # runs until stopped, reconnects with backoff
+koherent watch --once     # refresh the snapshots once and exit
 ```
 
 ---

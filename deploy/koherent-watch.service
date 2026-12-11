@@ -1,0 +1,25 @@
+[Unit]
+Description=Koherent watch — följer serverns händelseström och skriver bar-<actor>.json + calendar-<actor>.ics
+Documentation=file://%h/src/koherent/contracts/e10-server-backend.md
+# Client mode only: requires KOHERENT_URL (+ token). Do NOT enable on the primary (P52) before
+# the E10 cutover — it would overwrite the bar files the live database writes.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# KOHERENT_URL + KOHERENT_TOKEN (or a 0600 token file). Keep secrets out of the unit: put them in
+# %h/.config/koherent/watch.env (chmod 600) or set KOHERENT_TOKEN_FILE there.
+EnvironmentFile=%h/.config/koherent/watch.env
+ExecStart=%h/.local/bin/koherent watch
+Restart=always
+RestartSec=5
+# The binary already reconnects with backoff; this only covers a hard crash.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/koherent
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
