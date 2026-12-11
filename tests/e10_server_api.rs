@@ -1250,7 +1250,7 @@ async fn summary_doc_health_only_counts_documents_the_viewer_may_see() {
 }
 
 #[tokio::test]
-async fn hermes_bridge_endpoints_are_off_on_the_server() {
+async fn hermes_bridge_endpoints_are_gone_from_the_server() {
     let h = harness();
     // The env switch is opt-in; the test binary never sets it.
     assert!(std::env::var("KOHERENT_SERVER_HERMES").is_err());
@@ -1271,14 +1271,15 @@ async fn hermes_bridge_endpoints_are_off_on_the_server() {
     assert_eq!(local.hermes_cards.len(), 1, "the local CLI still shows it");
     let (_, rest) = h.get("/api/v1/summary", &h.pe_token).await;
     assert_eq!(rest["hermes_cards"], json!([]));
+    // E10c: the bridge runs on the laptop; the server's old `/hermes/*` endpoints are gone
+    // (they used to answer 501 in E10a).
     for (uri, body) in [
         ("/api/v1/hermes/sync", json!({})),
         ("/api/v1/hermes/reply", json!({"id": "x", "reply": "y"})),
         ("/api/v1/cases/c1/hermes", json!({})),
     ] {
-        let (st, v) = h.post(uri, &h.pe_token, body).await;
-        assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "{uri}");
-        assert!(v["error"].as_str().unwrap().contains("E10c"));
+        let (st, _) = h.post(uri, &h.pe_token, body).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{uri}");
     }
 }
 

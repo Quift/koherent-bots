@@ -580,17 +580,22 @@ enum GcalCommands {
 #[derive(Debug, Subcommand)]
 enum HermesCommands {
     /// Run full two-way reconciliation between koherent.db and Hermes 1.0 ~/.hermes/kanban.db
+    /// (client mode: the REST bridge between the server and this laptop's own kanban.db)
     Sync {
-        #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB", default_value_os_t = default_hermes_kanban_db())]
-        kanban_db: PathBuf,
+        /// Hermes kanban.db. Local mode: `HERMES_KANBAN_DB` (default koherent.db). Client mode
+        /// (`KOHERENT_URL`): this laptop's own `~/.hermes/kanban.db`.
+        #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB")]
+        kanban_db: Option<PathBuf>,
         #[arg(long, default_value = "default")]
         profile: String,
     },
     /// Dispatch a Koherent case directly into Hermes 1.0 kanban.db (--goal + koherent skill)
     Dispatch {
         case_id: String,
-        #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB", default_value_os_t = default_hermes_kanban_db())]
-        kanban_db: PathBuf,
+        /// Hermes kanban.db. Local mode: `HERMES_KANBAN_DB` (default koherent.db). Client mode
+        /// (`KOHERENT_URL`): this laptop's own `~/.hermes/kanban.db`.
+        #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB")]
+        kanban_db: Option<PathBuf>,
         #[arg(long, default_value = "default")]
         profile: String,
     },
@@ -599,8 +604,10 @@ enum HermesCommands {
         case_or_hermes_id: String,
         #[arg(long)]
         message: String,
-        #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB", default_value_os_t = default_hermes_kanban_db())]
-        kanban_db: PathBuf,
+        /// Hermes kanban.db. Local mode: `HERMES_KANBAN_DB` (default koherent.db). Client mode
+        /// (`KOHERENT_URL`): this laptop's own `~/.hermes/kanban.db`.
+        #[arg(long, env = "KOHERENT_HERMES_KANBAN_DB")]
+        kanban_db: Option<PathBuf>,
     },
     /// Deterministic archivist post-exit hook (BLAKE3 verify + case closure + gate sync)
     OnExit {
@@ -752,7 +759,7 @@ async fn main() -> Result<()> {
             );
         }
         // Ensure DB exists and schema is migrated before accepting connections.
-        let _ = Database::open(&cli.db)?;
+        let _ = Database::open_server(&cli.db)?;
         let state = Arc::new(AppState::new(cli.db.clone(), allow_local_dev));
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind(&bind)
@@ -1377,6 +1384,7 @@ async fn main() -> Result<()> {
         },
         Commands::Hermes { action } => match action {
             HermesCommands::Sync { kanban_db, profile } => {
+                let kanban_db = kanban_db.unwrap_or_else(default_hermes_kanban_db);
                 let rep = db.sync_with_hermes1(&actor, &kanban_db, &profile)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1396,6 +1404,7 @@ async fn main() -> Result<()> {
                 kanban_db,
                 profile,
             } => {
+                let kanban_db = kanban_db.unwrap_or_else(default_hermes_kanban_db);
                 let hid = db.dispatch_case_to_hermes1(&actor, &case_id, &kanban_db, &profile)?;
                 if cli.json {
                     println!(
@@ -1411,6 +1420,7 @@ async fn main() -> Result<()> {
                 message,
                 kanban_db,
             } => {
+                let kanban_db = kanban_db.unwrap_or_else(default_hermes_kanban_db);
                 db.reply_and_unblock_hermes1(&actor, &case_or_hermes_id, &message, &kanban_db)?;
                 if cli.json {
                     println!("{}", serde_json::json!({ "ok": true }));
@@ -2078,7 +2088,7 @@ fn run_client(
         Commands::Ooda { .. } => return Err(ClientError::unsupported("ooda scan").into()),
         Commands::Token { .. } => return Err(ClientError::unsupported("token create").into()),
         Commands::Storage { .. } => return Err(ClientError::unsupported("storage").into()),
-        Commands::Hermes { .. } => return Err(ClientError::unsupported("hermes").into()),
+        Commands::Hermes { action } => run_client_hermes(cfg, as_json, action)?,
         Commands::Mcp => return Err(ClientError::unsupported("mcp").into()),
         Commands::Serve { .. } => return Err(ClientError::unsupported("serve").into()),
         Commands::Watch { .. } => unreachable!("watch is handled before run_client"),
@@ -2148,5 +2158,85 @@ async fn run_watch(
         stop_signal.store(true, Ordering::Relaxed);
     });
     tokio::task::spawn_blocking(move || watch::run(&cfg, &opts, Some(stop))).await??;
+    Ok(())
+}
+
+/// E10c: the Hermes bridge over REST. Runs as the token's person against this laptop's own
+/// `kanban.db`; the server never sees a card (contracts/e10-server-backend.md §E10c).
+fn run_client_hermes(
+    cfg: &koherent::client::RemoteConfig,
+    as_json: bool,
+    action: HermesCommands,
+) -> Result<()> {
+    use koherent::bridge::{Bridge, BridgeOptions};
+    match action {
+        HermesCommands::Sync { kanban_db, profile } => {
+            let mut bridge = Bridge::open(cfg, BridgeOptions::new(kanban_db, &profile))?;
+            let rep = bridge.sync()?;
+            if as_json {
+                pretty(&rep)?;
+            } else {
+                println!(
+                    "Hermes 1.0 sync ({}): {} pushed | {} imported | {} gates synced | {} completions | {} unblocked | {} active cards | {} unreachable",
+                    bridge.me().id,
+                    rep.pushed_to_hermes,
+                    rep.imported_from_hermes,
+                    rep.gates_synced,
+                    rep.completed_synced,
+                    rep.unblocked_from_server,
+                    rep.active_hermes_cards,
+                    rep.cases_unreachable
+                );
+            }
+        }
+        HermesCommands::Dispatch {
+            case_id,
+            kanban_db,
+            profile,
+        } => {
+            let mut bridge = Bridge::open(cfg, BridgeOptions::new(kanban_db, &profile))?;
+            let hid = bridge.dispatch_case(&case_id)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "case_id": case_id, "hermes_task_id": hid })
+                );
+            } else {
+                println!("Dispatched {case_id} to Hermes 1.0 card {hid} (@{profile})");
+            }
+        }
+        HermesCommands::Reply {
+            case_or_hermes_id,
+            message,
+            kanban_db,
+        } => {
+            let mut bridge = Bridge::open(cfg, BridgeOptions::new(kanban_db, "default"))?;
+            bridge.reply(&case_or_hermes_id, &message)?;
+            if as_json {
+                println!("{}", serde_json::json!({ "ok": true }));
+            } else {
+                println!("Replied and unblocked {case_or_hermes_id}");
+            }
+        }
+        // The archivist's BLAKE3 check needs the files and the database in one place; with the
+        // server holding the data a worker exit is simply a sync pass (docs_verified stays 0).
+        HermesCommands::OnExit { task_id: _ } => {
+            let mut bridge = Bridge::open(cfg, BridgeOptions::new(None, "default"))?;
+            let rep = bridge.sync()?;
+            if as_json {
+                pretty(&koherent::models::ArchivistExitReport {
+                    tasks_inspected: rep.active_hermes_cards,
+                    docs_verified: 0,
+                    cases_closed: rep.completed_synced,
+                    gates_synced: rep.gates_synced,
+                })?;
+            } else {
+                println!(
+                    "Hermes exit: {} cards | {} cases closed | {} gates synced",
+                    rep.active_hermes_cards, rep.completed_synced, rep.gates_synced
+                );
+            }
+        }
+    }
     Ok(())
 }

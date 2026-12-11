@@ -2,7 +2,7 @@ use crate::caldav::{
     build_caldav_multistatus_xml, build_icalendar_feed, decode_basic_auth_password,
 };
 use crate::db::{Database, DbError};
-use crate::hermes1::default_hermes_kanban_db;
+use crate::hermes1::HermesCardState;
 use crate::models::{
     Actor, AgentState, CaseFilter, EventRecord, NewCase, NewNotification, Priority, Status,
     Visibility,
@@ -60,7 +60,7 @@ impl AppState {
     }
 
     pub fn open_db(&self) -> anyhow::Result<Database> {
-        Database::open(&self.db_path)
+        Database::open_server(&self.db_path)
     }
 
     pub fn publish(&self, ev: EventRecord) {
@@ -139,22 +139,11 @@ impl DbError {
     }
 }
 
-/// E10a: the Hermes bridge endpoints write into `~/.hermes/kanban.db` of whatever machine runs
-/// the daemon. On the living room server that file belongs to the server's own Hermes gateway,
-/// so a LAN token must not reach it. E10c replaces these endpoints.
+/// E10c: the Hermes bridge no longer exists on the server (the former `/hermes/*` endpoints are
+/// gone). `KOHERENT_SERVER_HERMES=1` only keeps a single-host install on the pre-E10 layout:
+/// the Hermes tables stay in the daemon's database and `summary` serves their cards.
 fn server_hermes_enabled() -> bool {
     std::env::var("KOHERENT_SERVER_HERMES").is_ok_and(|v| v == "1")
-}
-
-fn require_server_hermes() -> Result<(), ApiError> {
-    if server_hermes_enabled() {
-        return Ok(());
-    }
-    Err(ApiError {
-        status: StatusCode::NOT_IMPLEMENTED,
-        message: "hermes bridge runs on the laptop (E10c); set KOHERENT_SERVER_HERMES=1 to enable it on this server"
-            .to_string(),
-    })
 }
 
 /// True when `bind` (`host:port`) listens on loopback only.
@@ -185,9 +174,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/summary", get(summary_handler))
         .route("/api/v1/projects", get(list_projects_handler))
-        .route("/api/v1/projects/{id}/offload", post(offload_project_handler))
-        .route("/api/v1/projects/{id}/hydrate", post(hydrate_project_handler))
-        .route("/api/v1/cases", get(list_cases_handler).post(create_case_handler))
+        .route(
+            "/api/v1/projects/{id}/offload",
+            post(offload_project_handler),
+        )
+        .route(
+            "/api/v1/projects/{id}/hydrate",
+            post(hydrate_project_handler),
+        )
+        .route(
+            "/api/v1/cases",
+            get(list_cases_handler).post(create_case_handler),
+        )
         .route("/api/v1/cases/{id}", get(get_case_handler))
         .route(
             "/api/v1/cases/{id}/tasks",
@@ -196,8 +194,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/cases/{id}/now", post(set_now_handler))
         .route("/api/v1/cases/{id}/claim", post(claim_case_handler))
         .route("/api/v1/cases/{id}/gate", post(open_gate_handler))
-        .route("/api/v1/cases/{id}/resolve-gate", post(resolve_gate_handler))
-        .route("/api/v1/cases/{id}/hermes", post(dispatch_hermes_handler))
+        .route(
+            "/api/v1/cases/{id}/resolve-gate",
+            post(resolve_gate_handler),
+        )
+        .route("/api/v1/cases/{id}/hermes-link", post(hermes_link_handler))
+        .route(
+            "/api/v1/cases/{id}/hermes-state",
+            post(hermes_state_handler),
+        )
         .route("/api/v1/cases/{id}/close", post(close_case_handler))
         // E10a: priority queue (E9) over REST
         .route("/api/v1/queue", get(queue_handler))
@@ -211,18 +216,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/gcal/events", get(gcal_events_handler))
         .route("/api/v1/orgs", get(list_orgs_handler))
         .route("/api/v1/tasks/{id}/toggle", post(toggle_task_handler))
-        .route("/api/v1/documents", get(list_docs_handler).post(register_doc_handler))
+        .route(
+            "/api/v1/documents",
+            get(list_docs_handler).post(register_doc_handler),
+        )
         .route("/api/v1/documents/{id}/verify", post(verify_doc_handler))
         .route("/api/v1/ooda/scan", post(ooda_scan_handler))
         .route("/api/v1/notify", post(send_notify_handler))
         .route("/api/v1/notifications", get(list_notifications_handler))
-        .route("/api/v1/notifications/{id}/dismiss", post(dismiss_notification_handler))
+        .route(
+            "/api/v1/notifications/{id}/dismiss",
+            post(dismiss_notification_handler),
+        )
         .route(
             "/api/v1/notifications/{id}/ack-desktop",
             post(ack_notification_desktop_handler),
         )
-        .route("/api/v1/hermes/sync", post(hermes_sync_handler))
-        .route("/api/v1/hermes/reply", post(hermes_reply_handler))
         .route("/api/v1/events/stream", get(sse_stream_handler))
         // CalDAV / iCalendar (RFC 5545 + DAVx5 GrapheneOS discovery)
         .route("/.well-known/caldav", any(well_known_caldav_handler))
@@ -230,7 +239,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/caldav/", any(caldav_root_handler))
         .route("/caldav/calendar.ics", get(caldav_ics_handler))
         .route("/caldav/{actor}/", any(caldav_actor_collection_handler))
-        .route("/caldav/{actor}/calendar.ics", get(caldav_actor_ics_handler))
+        .route(
+            "/caldav/{actor}/calendar.ics",
+            get(caldav_actor_ics_handler),
+        )
         .with_state(state)
 }
 
@@ -333,7 +345,10 @@ async fn index_html_handler() -> Response {
 }
 
 async fn manifest_handler() -> Response {
-    static_response("application/manifest+json; charset=utf-8", PWA_MANIFEST_JSON)
+    static_response(
+        "application/manifest+json; charset=utf-8",
+        PWA_MANIFEST_JSON,
+    )
 }
 
 async fn icon_handler() -> Response {
@@ -358,9 +373,7 @@ async fn auth_me_handler(
     })))
 }
 
-async fn oidc_login_handler(
-    State(state): State<Arc<AppState>>,
-) -> Result<Redirect, ApiError> {
+async fn oidc_login_handler(State(state): State<Arc<AppState>>) -> Result<Redirect, ApiError> {
     let Some(ref oidc) = state.oidc else {
         return Ok(Redirect::to("/?oidc=not_configured"));
     };
@@ -383,7 +396,9 @@ async fn oidc_callback_handler(
     Query(q): Query<OidcCallbackQuery>,
 ) -> Result<Response, ApiError> {
     let Some(ref oidc) = state.oidc else {
-        return Err(ApiError::bad_request("OIDC is not configured on this server"));
+        return Err(ApiError::bad_request(
+            "OIDC is not configured on this server",
+        ));
     };
     let verifier = {
         let db = state.open_db()?;
@@ -460,9 +475,7 @@ async fn logout_handler(
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static(
-            "koherent_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-        ),
+        HeaderValue::from_static("koherent_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
     );
     Ok(resp)
 }
@@ -497,7 +510,9 @@ async fn list_projects_handler(
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
     let projects = db.list_projects(&actor)?;
-    Ok(Json(serde_json::json!({ "ok": true, "projects": projects })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "projects": projects }),
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -731,8 +746,7 @@ async fn open_gate_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
-    let (case, ev) =
-        db.open_human_gate(&actor, &id, &req.prompt, req.target_human.as_deref())?;
+    let (case, ev) = db.open_human_gate(&actor, &id, &req.prompt, req.target_human.as_deref())?;
     state.publish(ev);
     Ok(Json(serde_json::json!({ "ok": true, "case": case })))
 }
@@ -895,7 +909,9 @@ async fn send_notify_handler(
     let (notif, ev) = db.send_notification(
         &actor,
         NewNotification {
-            recipient_id: req.recipient_id.unwrap_or_else(|| "pierre-emil".to_string()),
+            recipient_id: req
+                .recipient_id
+                .unwrap_or_else(|| "pierre-emil".to_string()),
             urgency: req.urgency.unwrap_or_else(|| "normal".to_string()),
             title: req.title,
             body: req.body.unwrap_or_default(),
@@ -920,7 +936,9 @@ async fn list_notifications_handler(
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
     let notifs = db.list_unread_notifications(&actor)?;
-    Ok(Json(serde_json::json!({ "ok": true, "notifications": notifs })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "notifications": notifs }),
+    ))
 }
 
 async fn dismiss_notification_handler(
@@ -952,48 +970,60 @@ async fn ack_notification_desktop_handler(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-async fn dispatch_hermes_handler(
+#[derive(Debug, Deserialize)]
+struct HermesLinkReq {
+    card_id: String,
+    profile: Option<String>,
+    assignee: Option<String>,
+}
+
+/// E10c: a laptop's bridge reports that it created kanban card `card_id` for this case.
+async fn hermes_link_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Json(req): Json<HermesLinkReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if req.card_id.trim().is_empty() {
+        return Err(ApiError::bad_request("card_id cannot be empty"));
+    }
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
-    require_server_hermes()?;
-    let hermes_db = default_hermes_kanban_db();
-    let hid = db.dispatch_case_to_hermes1(&actor, &id, &hermes_db, "default")?;
-    Ok(Json(serde_json::json!({ "ok": true, "hermes_task_id": hid })))
-}
-
-async fn hermes_sync_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let db = state.open_db()?;
-    let actor = authenticate(&state, &db, &headers, None)?;
-    require_server_hermes()?;
-    let hermes_db = default_hermes_kanban_db();
-    let report = db.sync_with_hermes1(&actor, &hermes_db, "default")?;
-    Ok(Json(serde_json::json!({ "ok": true, "report": report })))
+    let (case, ev) = db.link_hermes_card(
+        &actor,
+        &id,
+        req.card_id.trim(),
+        req.profile.as_deref().unwrap_or("default"),
+        req.assignee.as_deref(),
+    )?;
+    if let Some(ev) = ev {
+        state.publish(ev);
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "case": case })))
 }
 
 #[derive(Debug, Deserialize)]
-struct HermesReplyReq {
-    id: String,
-    reply: String,
+struct HermesStateReq {
+    card_id: String,
+    state: String,
 }
 
-async fn hermes_reply_handler(
+/// E10c: the linked card runs / waits for its reviewer / is ready again. Never a gate.
+async fn hermes_state_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<HermesReplyReq>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<HermesStateReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let card_state = HermesCardState::parse(&req.state)
+        .ok_or_else(|| ApiError::bad_request("state must be queued, running or review"))?;
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
-    require_server_hermes()?;
-    let hermes_db = default_hermes_kanban_db();
-    db.reply_and_unblock_hermes1(&actor, &req.id, &req.reply, &hermes_db)?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let (case, ev) = db.set_hermes_card_state(&actor, &id, &req.card_id, card_state)?;
+    if let Some(ev) = ev {
+        state.publish(ev);
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "case": case })))
 }
 
 #[derive(Debug, Default, Deserialize)]

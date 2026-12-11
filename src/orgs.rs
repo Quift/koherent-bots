@@ -20,7 +20,11 @@ pub const F_PILLARS: [(&str, &str); 9] = [
     ("F9", "Governance, Finance & Risk"),
 ];
 
-pub fn parse_org_yaml(raw: &str, fallback_bucket: &str, fallback_kind: &str) -> (String, String, String, Vec<String>, Option<String>) {
+pub fn parse_org_yaml(
+    raw: &str,
+    fallback_bucket: &str,
+    fallback_kind: &str,
+) -> (String, String, String, Vec<String>, Option<String>) {
     let mut bucket = fallback_bucket.to_string();
     let mut kind = fallback_kind.to_string();
     let mut status = "active".to_string();
@@ -78,8 +82,8 @@ pub fn format_org_yaml(org: &OrgRecord) -> String {
 
 fn map_org_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrgRecord> {
     let members_raw: String = row.get(4)?;
-    let members: Vec<String> = serde_json::from_str(&members_raw)
-        .unwrap_or_else(|_| vec!["pierre-emil".to_string()]);
+    let members: Vec<String> =
+        serde_json::from_str(&members_raw).unwrap_or_else(|_| vec!["pierre-emil".to_string()]);
     Ok(OrgRecord {
         id: row.get(0)?,
         bucket: row.get(1)?,
@@ -95,13 +99,22 @@ fn map_org_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrgRecord> {
 impl Database {
     pub fn upsert_org(&self, org: &OrgRecord) -> Result<()> {
         if !matches!(org.bucket.as_str(), "personal" | "professional") {
-            bail!("invalid org bucket '{}' (expected personal|professional)", org.bucket);
+            bail!(
+                "invalid org bucket '{}' (expected personal|professional)",
+                org.bucket
+            );
         }
-        if !matches!(org.kind.as_str(), "individual" | "household" | "internal" | "client") {
+        if !matches!(
+            org.kind.as_str(),
+            "individual" | "household" | "internal" | "client"
+        ) {
             bail!("invalid org kind '{}'", org.kind);
         }
         if !matches!(org.status.as_str(), "active" | "inactive") {
-            bail!("invalid org status '{}' (expected active|inactive)", org.status);
+            bail!(
+                "invalid org status '{}' (expected active|inactive)",
+                org.status
+            );
         }
         let parent_id = self.existing_id("orgs", org.parent_org_id.as_deref())?;
         let members_json = serde_json::to_string(&org.members)?;
@@ -223,7 +236,10 @@ impl Database {
         }
 
         let hold_until: i64 = 4_102_444_800; // 2100-01-01 freeze sentinel
-        let frozen_or_resumed = if normalized == "inactive" {
+        let frozen_or_resumed = if !self.has_hermes_tables() {
+            // E10c: the server has no kanban table; laptops freeze their own cards.
+            0
+        } else if normalized == "inactive" {
             self.conn.execute(
                 "UPDATE tasks
                  SET status = 'scheduled', scheduled_until = ?1
@@ -336,25 +352,29 @@ impl Database {
         }
 
         // Insert Card #1 into Hermes `tasks` in the unified `koherent.db` WAL database!
+        // E10c: a server database has no kanban table, so no card is created there (empty id).
+        let has_cards = self.has_hermes_tables();
         let idem_key = format!("org-onboarding:{slug}");
-        let existing_tid: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM tasks WHERE idempotency_key = ?1 LIMIT 1",
-                params![idem_key],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let existing_tid: Option<String> = if has_cards {
+            self.conn
+                .query_row(
+                    "SELECT id FROM tasks WHERE idempotency_key = ?1 LIMIT 1",
+                    params![idem_key],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
 
-        let card_id = if let Some(tid) = existing_tid {
+        let card_id = if !has_cards {
+            String::new()
+        } else if let Some(tid) = existing_tid {
             tid
         } else {
             let mut rnd = [0u8; 4];
             OsRng.fill_bytes(&mut rnd);
-            let tid = format!(
-                "t_{:02x}{:02x}{:02x}{:02x}",
-                rnd[0], rnd[1], rnd[2], rnd[3]
-            );
+            let tid = format!("t_{:02x}{:02x}{:02x}{:02x}", rnd[0], rnd[1], rnd[2], rnd[3]);
             let epoch = Utc::now().timestamp();
             let body = format!(
                 "Reviews: critic\nGate: none\nTenant: `{slug}`\nWorkspace: `{}`\n\n## Onboarding Brief — Strategic Cadence as a Service\n\n1. **`scout`**: Harvest `{raw_slug}`'s public website, positioning, team/offer footprint, and any kickoff notes in `{}/deliverables/` into a clean fact packet.\n2. **`strategist`**: Score initial `F1–F9` structural symmetry across `{}/pillars/`, identify missing feedback loops or unowned bottlenecks, and draft **10 high-leverage diagnostic questions** for Pierre-Emil's executive kickoff session.\n3. **`critic`**: Verify zero fabricated facts before marking complete.",

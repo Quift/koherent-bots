@@ -494,6 +494,12 @@ pub struct HermesSyncReport {
     pub gates_synced: usize,
     pub completed_synced: usize,
     pub active_hermes_cards: usize,
+    /// E10c (remote bridge): cards whose case the server no longer shows this person.
+    #[serde(default)]
+    pub cases_unreachable: usize,
+    /// E10c (remote bridge): cards moved on because the human answered a gate on the server.
+    #[serde(default)]
+    pub unblocked_from_server: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

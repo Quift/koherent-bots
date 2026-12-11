@@ -10,6 +10,157 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+/// Hermes 1.0 ("Olympus") kanban kernel tables + indexes. Before E10c they lived in the same file
+/// as the Koherent tables (`HERMES_KANBAN_DB = koherent.db`). Since E10c (option B) every laptop
+/// keeps them in its own `kanban.db`; the server opens its database with [`Database::open_server`]
+/// and never creates them (contracts/e10-server-backend.md §E10c.2).
+const HERMES_SCHEMA_DDL: &str = "
+            -- Hermes 1.0 ('Olympus') Native Kanban Schema inside the single unified koherent.db WAL file
+            CREATE TABLE IF NOT EXISTS tasks (
+                id                   TEXT PRIMARY KEY,
+                title                TEXT NOT NULL,
+                body                 TEXT,
+                assignee             TEXT,
+                status               TEXT NOT NULL,
+                priority             INTEGER DEFAULT 0,
+                created_by           TEXT,
+                created_at           INTEGER NOT NULL,
+                started_at           INTEGER,
+                completed_at         INTEGER,
+                workspace_kind       TEXT NOT NULL DEFAULT 'scratch',
+                workspace_path       TEXT,
+                branch_name          TEXT,
+                project_id           TEXT,
+                claim_lock           TEXT,
+                claim_expires        INTEGER,
+                tenant               TEXT,
+                result               TEXT,
+                idempotency_key      TEXT,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                worker_pid           INTEGER,
+                worker_started_at    INTEGER,
+                last_failure_error   TEXT,
+                max_runtime_seconds  INTEGER,
+                last_heartbeat_at    INTEGER,
+                current_run_id       INTEGER,
+                workflow_template_id TEXT,
+                current_step_key     TEXT,
+                skills               TEXT,
+                model_override       TEXT,
+                provider_override    TEXT,
+                reasoning_effort     TEXT,
+                max_retries          INTEGER,
+                goal_mode            INTEGER NOT NULL DEFAULT 0,
+                goal_max_turns       INTEGER,
+                completion_contract  TEXT,
+                session_id           TEXT,
+                block_kind           TEXT,
+                block_recurrences    INTEGER NOT NULL DEFAULT 0,
+                scheduled_until      INTEGER,
+                case_id              TEXT REFERENCES cases(id) ON DELETE SET NULL,
+                ooda_doc_id          TEXT REFERENCES documents(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_links (
+                parent_id  TEXT NOT NULL,
+                child_id   TEXT NOT NULL,
+                PRIMARY KEY (parent_id, child_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS task_comments (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id    TEXT NOT NULL,
+                author     TEXT NOT NULL,
+                body       TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_events (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id    TEXT NOT NULL,
+                run_id     INTEGER,
+                kind       TEXT NOT NULL,
+                payload    TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_runs (
+                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id             TEXT NOT NULL,
+                profile             TEXT,
+                step_key            TEXT,
+                status              TEXT NOT NULL,
+                claim_lock          TEXT,
+                claim_expires       INTEGER,
+                worker_pid          INTEGER,
+                worker_started_at   INTEGER,
+                max_runtime_seconds INTEGER,
+                last_heartbeat_at   INTEGER,
+                started_at          INTEGER NOT NULL,
+                ended_at            INTEGER,
+                outcome             TEXT,
+                summary             TEXT,
+                metadata            TEXT,
+                error               TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS task_attachments (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id      TEXT NOT NULL,
+                filename     TEXT NOT NULL,
+                stored_path  TEXT NOT NULL,
+                content_type TEXT,
+                size         INTEGER NOT NULL DEFAULT 0,
+                uploaded_by  TEXT,
+                created_at   INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kanban_notify_subs (
+                task_id            TEXT NOT NULL,
+                platform           TEXT NOT NULL,
+                chat_id            TEXT NOT NULL,
+                thread_id          TEXT NOT NULL DEFAULT '',
+                user_id            TEXT,
+                user_id_alt        TEXT,
+                chat_type          TEXT,
+                notifier_profile   TEXT,
+                delivery_mode      TEXT NOT NULL DEFAULT 'notify',
+                delivery_metadata  TEXT,
+                created_at         INTEGER NOT NULL,
+                last_event_id      INTEGER NOT NULL DEFAULT 0,
+                last_ping_event_id INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (task_id, platform, chat_id, thread_id)
+            );
+
+            -- Hermes 1.0 canonical indexes + Koherent linking indexes
+            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant);
+            CREATE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key);
+            CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_case_id ON tasks(case_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_ooda_doc_id ON tasks(ooda_doc_id);
+            CREATE INDEX IF NOT EXISTS idx_links_child ON task_links(child_id);
+            CREATE INDEX IF NOT EXISTS idx_links_parent ON task_links(parent_id);
+            CREATE INDEX IF NOT EXISTS idx_comments_task ON task_comments(task_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_runs_task ON task_runs(task_id, started_at);
+            CREATE INDEX IF NOT EXISTS idx_runs_status ON task_runs(status);
+            CREATE INDEX IF NOT EXISTS idx_attachments_task ON task_attachments(task_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_notify_task ON kanban_notify_subs(task_id);
+";
+
+/// The Hermes kernel tables (what `scripts/e10c-split-db.py` moves to a laptop's `kanban.db`).
+pub const HERMES_TABLES: [&str; 7] = [
+    "tasks",
+    "task_links",
+    "task_comments",
+    "task_events",
+    "task_runs",
+    "task_attachments",
+    "kanban_notify_subs",
+];
+
 pub struct Database {
     pub(crate) conn: Connection,
     pub(crate) snapshot_dir: Option<PathBuf>,
@@ -66,7 +217,21 @@ pub fn slugify(input: &str) -> String {
 }
 
 impl Database {
+    /// Opens (and migrates) a database that holds both the Koherent tables and the Hermes kernel
+    /// tables: the local/unified layout used by the CLI before the E10 cutover.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, true)
+    }
+
+    /// E10c: opens the server's database. The Hermes kernel tables are not created (they live in
+    /// each laptop's own `kanban.db`); a copy that still contains them keeps its rows untouched.
+    /// Setting `KOHERENT_SERVER_HERMES=1` restores the pre-E10c layout (single-host installs).
+    pub fn open_server(path: &Path) -> Result<Self> {
+        let legacy = std::env::var("KOHERENT_SERVER_HERMES").is_ok_and(|v| v == "1");
+        Self::open_with(path, legacy)
+    }
+
+    fn open_with(path: &Path, hermes_tables: bool) -> Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -78,7 +243,7 @@ impl Database {
             .with_context(|| format!("failed to open SQLite database {}", path.display()))?;
         let snapshot_dir = path.parent().map(Path::to_path_buf);
         let db = Self { conn, snapshot_dir };
-        db.init()?;
+        db.init(hermes_tables)?;
         if let Some(ref dir) = db.snapshot_dir
             && !dir.join("bar-pierre-emil.json").exists()
         {
@@ -93,8 +258,22 @@ impl Database {
             conn,
             snapshot_dir: None,
         };
-        db.init()?;
+        db.init(true)?;
         Ok(db)
+    }
+
+    /// True when `name` exists as a table in this database.
+    pub fn has_table(&self, name: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
+            |r| r.get::<_, i64>(0),
+        )? > 0)
+    }
+
+    /// True when the Hermes kernel table `tasks` is present (false on a server database).
+    pub fn has_hermes_tables(&self) -> bool {
+        self.has_table("tasks").unwrap_or(false)
     }
 
     fn ensure_column(&self, table: &str, col_name: &str, col_ddl: &str) -> Result<()> {
@@ -158,7 +337,7 @@ impl Database {
         Ok(())
     }
 
-    fn init(&self) -> Result<()> {
+    fn init(&self, hermes_tables: bool) -> Result<()> {
         self.conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -347,123 +526,6 @@ impl Database {
                 updated_at TEXT NOT NULL
             );
 
-            -- Hermes 1.0 ('Olympus') Native Kanban Schema inside the single unified koherent.db WAL file
-            CREATE TABLE IF NOT EXISTS tasks (
-                id                   TEXT PRIMARY KEY,
-                title                TEXT NOT NULL,
-                body                 TEXT,
-                assignee             TEXT,
-                status               TEXT NOT NULL,
-                priority             INTEGER DEFAULT 0,
-                created_by           TEXT,
-                created_at           INTEGER NOT NULL,
-                started_at           INTEGER,
-                completed_at         INTEGER,
-                workspace_kind       TEXT NOT NULL DEFAULT 'scratch',
-                workspace_path       TEXT,
-                branch_name          TEXT,
-                project_id           TEXT,
-                claim_lock           TEXT,
-                claim_expires        INTEGER,
-                tenant               TEXT,
-                result               TEXT,
-                idempotency_key      TEXT,
-                consecutive_failures INTEGER NOT NULL DEFAULT 0,
-                worker_pid           INTEGER,
-                worker_started_at    INTEGER,
-                last_failure_error   TEXT,
-                max_runtime_seconds  INTEGER,
-                last_heartbeat_at    INTEGER,
-                current_run_id       INTEGER,
-                workflow_template_id TEXT,
-                current_step_key     TEXT,
-                skills               TEXT,
-                model_override       TEXT,
-                provider_override    TEXT,
-                reasoning_effort     TEXT,
-                max_retries          INTEGER,
-                goal_mode            INTEGER NOT NULL DEFAULT 0,
-                goal_max_turns       INTEGER,
-                completion_contract  TEXT,
-                session_id           TEXT,
-                block_kind           TEXT,
-                block_recurrences    INTEGER NOT NULL DEFAULT 0,
-                scheduled_until      INTEGER,
-                case_id              TEXT REFERENCES cases(id) ON DELETE SET NULL,
-                ooda_doc_id          TEXT REFERENCES documents(id) ON DELETE SET NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS task_links (
-                parent_id  TEXT NOT NULL,
-                child_id   TEXT NOT NULL,
-                PRIMARY KEY (parent_id, child_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS task_comments (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id    TEXT NOT NULL,
-                author     TEXT NOT NULL,
-                body       TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS task_events (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id    TEXT NOT NULL,
-                run_id     INTEGER,
-                kind       TEXT NOT NULL,
-                payload    TEXT,
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS task_runs (
-                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id             TEXT NOT NULL,
-                profile             TEXT,
-                step_key            TEXT,
-                status              TEXT NOT NULL,
-                claim_lock          TEXT,
-                claim_expires       INTEGER,
-                worker_pid          INTEGER,
-                worker_started_at   INTEGER,
-                max_runtime_seconds INTEGER,
-                last_heartbeat_at   INTEGER,
-                started_at          INTEGER NOT NULL,
-                ended_at            INTEGER,
-                outcome             TEXT,
-                summary             TEXT,
-                metadata            TEXT,
-                error               TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS task_attachments (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id      TEXT NOT NULL,
-                filename     TEXT NOT NULL,
-                stored_path  TEXT NOT NULL,
-                content_type TEXT,
-                size         INTEGER NOT NULL DEFAULT 0,
-                uploaded_by  TEXT,
-                created_at   INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS kanban_notify_subs (
-                task_id            TEXT NOT NULL,
-                platform           TEXT NOT NULL,
-                chat_id            TEXT NOT NULL,
-                thread_id          TEXT NOT NULL DEFAULT '',
-                user_id            TEXT,
-                user_id_alt        TEXT,
-                chat_type          TEXT,
-                notifier_profile   TEXT,
-                delivery_mode      TEXT NOT NULL DEFAULT 'notify',
-                delivery_metadata  TEXT,
-                created_at         INTEGER NOT NULL,
-                last_event_id      INTEGER NOT NULL DEFAULT 0,
-                last_ping_event_id INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (task_id, platform, chat_id, thread_id)
-            );
-
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 actor_id TEXT NOT NULL,
@@ -543,24 +605,12 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_notifs_recipient ON notifications(recipient_id, read_at);
             CREATE INDEX IF NOT EXISTS idx_calendar_events_actor_start ON calendar_events(actor_id, start_at);
 
-            -- Hermes 1.0 canonical indexes + Koherent linking indexes
-            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
-            CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
-            CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant);
-            CREATE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key);
-            CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id);
-            CREATE INDEX IF NOT EXISTS idx_tasks_case_id ON tasks(case_id);
-            CREATE INDEX IF NOT EXISTS idx_tasks_ooda_doc_id ON tasks(ooda_doc_id);
-            CREATE INDEX IF NOT EXISTS idx_links_child ON task_links(child_id);
-            CREATE INDEX IF NOT EXISTS idx_links_parent ON task_links(parent_id);
-            CREATE INDEX IF NOT EXISTS idx_comments_task ON task_comments(task_id, created_at);
-            CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, created_at);
-            CREATE INDEX IF NOT EXISTS idx_runs_task ON task_runs(task_id, started_at);
-            CREATE INDEX IF NOT EXISTS idx_runs_status ON task_runs(status);
-            CREATE INDEX IF NOT EXISTS idx_attachments_task ON task_attachments(task_id, created_at);
-            CREATE INDEX IF NOT EXISTS idx_notify_task ON kanban_notify_subs(task_id);
             ",
         )?;
+
+        if hermes_tables {
+            self.conn.execute_batch(HERMES_SCHEMA_DDL)?;
+        }
 
         // Idempotent additive migrations for pre-E8 databases (both Koherent & Hermes initialized):
         self.ensure_column("cases", "hermes_task_id", "hermes_task_id TEXT")?;
@@ -600,17 +650,19 @@ impl Database {
             "org_id",
             "org_id TEXT REFERENCES orgs(id) ON DELETE SET NULL",
         )?;
-        self.ensure_column("tasks", "completion_contract", "completion_contract TEXT")?;
-        self.ensure_column(
-            "tasks",
-            "case_id",
-            "case_id TEXT REFERENCES cases(id) ON DELETE SET NULL",
-        )?;
-        self.ensure_column(
-            "tasks",
-            "ooda_doc_id",
-            "ooda_doc_id TEXT REFERENCES documents(id) ON DELETE SET NULL",
-        )?;
+        if self.has_table("tasks")? {
+            self.ensure_column("tasks", "completion_contract", "completion_contract TEXT")?;
+            self.ensure_column(
+                "tasks",
+                "case_id",
+                "case_id TEXT REFERENCES cases(id) ON DELETE SET NULL",
+            )?;
+            self.ensure_column(
+                "tasks",
+                "ooda_doc_id",
+                "ooda_doc_id TEXT REFERENCES documents(id) ON DELETE SET NULL",
+            )?;
+        }
 
         // E9a priority queue (additive + idempotent): ranks, not_before, waiting_on, case_deps.
         self.ensure_column("projects", "rank", "rank INTEGER")?;
@@ -643,6 +695,10 @@ impl Database {
             ("pierre-emil", "human", "Pierre-Emil"),
             ("solveig", "human", "Solveig"),
             ("hermes", "agent", "Hermes Agent"),
+            // E10c: one Hermes per person. A shared case owned by someone else is only picked up
+            // by this person's bridge when it is assigned to `hermes-<person>`.
+            ("hermes-pierre-emil", "agent", "Hermes (Pierre-Emil)"),
+            ("hermes-solveig", "agent", "Hermes (Solveig)"),
             ("strategist", "agent", "Strategist (Opus)"),
             ("projektledare", "agent", "Projektledare (Sonnet/Opus)"),
             ("concierge", "agent", "Concierge (Sonnet)"),

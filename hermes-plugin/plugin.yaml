@@ -1,8 +1,8 @@
 manifest_version: 2
 name: koherent
 label: "Koherent Life OS"
-version: 0.1.0
-description: "Two-way bridge between Hermes 1.0 (Olympus) kanban.db and Koherent Life OS (work.koherent.se), plus the koherent_notify multi-device Omarchy desktop and GrapheneOS notification tool."
+version: 0.2.0
+description: "Two-way bridge between a laptop's own Hermes 1.0 (Olympus) kanban.db and the Koherent server over REST (E10c; local unified-db mode before the cutover), plus the koherent_notify multi-device Omarchy desktop and GrapheneOS notification tool."
 author: "Pierre-Emil & Koherent"
 license: MIT
 homepage: https://github.com/Quift/koherent-bots
@@ -30,3 +30,23 @@ config_schema:
     label: "Tick sync interval (seconds)"
     default: 15
     description: "Minimum seconds between automatic kanban.db <-> koherent.db syncs on dispatch ticks."
+  koherent_url:
+    type: str
+    label: "Koherent server URL (remote mode)"
+    default: ""
+    description: "e.g. http://192.168.1.247:8787. Empty = local unified-db mode (or KOHERENT_URL in the environment). In remote mode the bridge runs as the person whose token is in ~/.config/koherent/token."
+  token_file:
+    type: str
+    label: "Token file (remote mode)"
+    default: ""
+    description: "Path to the bearer token file (mode 0600). Empty = ~/.config/koherent/token."
+  person:
+    type: str
+    label: "Person (remote mode)"
+    default: ""
+    description: "Default notification recipient. Empty = the token's person (asked from the server once)."
+  kanban_db:
+    type: str
+    label: "Laptop kanban.db (remote mode)"
+    default: ""
+    description: "Empty = HERMES_KANBAN_DB or ~/.hermes/kanban.db. The bridge refuses a file that is really the old unified koherent.db."

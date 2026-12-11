@@ -1,7 +1,7 @@
-use crate::db::{Database, now_iso};
+use crate::db::{Database, DbError, now_iso};
 use crate::models::{
-    Actor, AgentState, ArchivistExitReport, CaseFilter, HermesCardSummary, HermesSyncReport,
-    NewCase, NewNotification, Priority, Status, Visibility,
+    Actor, AgentState, ArchivistExitReport, Case, CaseFilter, EventRecord, HermesCardSummary,
+    HermesSyncReport, NewCase, NewNotification, Priority, Status, Visibility,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -28,7 +28,7 @@ pub fn default_hermes_kanban_db() -> PathBuf {
     base.join("koherent/koherent.db")
 }
 
-fn open_or_init_hermes1_db(path: &Path) -> Result<Connection> {
+pub(crate) fn open_or_init_hermes1_db(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -107,7 +107,7 @@ fn open_or_init_hermes1_db(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn new_hermes_card_id() -> String {
+pub(crate) fn new_hermes_card_id() -> String {
     let mut rnd = [0u8; 4];
     OsRng.fill_bytes(&mut rnd);
     format!(
@@ -116,7 +116,7 @@ fn new_hermes_card_id() -> String {
     )
 }
 
-fn hermes_priority_int(p: Priority) -> i64 {
+pub(crate) fn hermes_priority_int(p: Priority) -> i64 {
     match p {
         Priority::Critical => 30,
         Priority::High => 20,
@@ -853,4 +853,234 @@ impl Database {
         let _ = self.write_bar_snapshots();
         Ok(rep)
     }
+}
+
+// ---------------------------------------------------------------------------
+// E10c: server-side half of the REST bridge (contracts/e10-server-backend.md §E10c.3).
+//
+// The server never sees a kanban card. A laptop's bridge (`src/bridge.rs`) tells it, through
+// these two operations, which card carries a case and what the card is doing. Gates and
+// closing go through the ordinary case operations (`open_human_gate`, `close_case`).
+// ---------------------------------------------------------------------------
+
+/// What the card of a case is doing, as reported by the laptop's bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HermesCardState {
+    /// Back in the ready queue (e.g. after the human answered a gate).
+    Queued,
+    /// A worker runs the card.
+    Running,
+    /// Waiting for its reviewer profile. Never a human gate.
+    Review,
+}
+
+impl HermesCardState {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+}
+
+/// `hermes-<person>`: the agent actor a person's own Hermes works as.
+pub fn person_hermes_id(person: &str) -> String {
+    format!("hermes-{person}")
+}
+
+impl Database {
+    /// True when `actor` (a person) may bridge `case` to their own kanban: they own it, or it is
+    /// assigned to their own Hermes (`hermes-<actor>`). Everything else that merely *shows up*
+    /// in their queue (a shared case of someone else, assigned to a generic agent) stays with
+    /// its owner's laptop, so two laptops never run the same case.
+    pub fn bridge_may_run(actor: &Actor, case: &Case) -> bool {
+        actor.kind == "human"
+            && (case.owner_id == actor.id || case.assignee_id == person_hermes_id(&actor.id))
+    }
+
+    /// Records that `actor`'s laptop created kanban card `card_id` for `case_id`.
+    ///
+    /// * `409` when the case is closed, is not assigned to an agent (and no `assignee` is given),
+    ///   or is already linked to a *different* card (first laptop wins);
+    /// * `403` when the case is invisible to `actor` or not theirs to bridge;
+    /// * idempotent for the same `card_id` (returns the case, no event).
+    pub fn link_hermes_card(
+        &self,
+        actor: &Actor,
+        case_id: &str,
+        card_id: &str,
+        profile: &str,
+        assignee: Option<&str>,
+    ) -> Result<(Case, Option<EventRecord>)> {
+        let case = self.get_case(actor, case_id)?;
+        if !Self::bridge_may_run(actor, &case) {
+            anyhow::bail!(DbError::Forbidden(format!(
+                "case '{case_id}' is not yours to run (owner {}, assignee {})",
+                case.owner_id, case.assignee_id
+            )));
+        }
+        if case.status == Status::Closed {
+            anyhow::bail!(DbError::Conflict(format!(
+                "case '{case_id}' is already closed"
+            )));
+        }
+        if let Some(existing) = case.hermes_task_id.as_deref()
+            && !existing.is_empty()
+        {
+            if existing == card_id {
+                return Ok((case, None));
+            }
+            anyhow::bail!(DbError::Conflict(format!(
+                "case '{case_id}' is already linked to Hermes card '{existing}'"
+            )));
+        }
+        let new_assignee = match assignee {
+            Some(a) => {
+                let target = self
+                    .get_actor(a)?
+                    .ok_or_else(|| DbError::NotFound(format!("actor '{a}'")))?;
+                if target.kind != "agent" {
+                    anyhow::bail!(DbError::Conflict(format!("'{a}' is not an agent")));
+                }
+                if case.owner_id != actor.id && a != person_hermes_id(&actor.id) {
+                    anyhow::bail!(DbError::Forbidden(
+                        "only the owner may hand a case to another agent".to_string()
+                    ));
+                }
+                a.to_string()
+            }
+            None => {
+                let current = self.get_actor(&case.assignee_id)?;
+                if current.is_none_or(|a| a.kind != "agent") {
+                    anyhow::bail!(DbError::Conflict(format!(
+                        "case '{case_id}' is not assigned to an agent"
+                    )));
+                }
+                case.assignee_id.clone()
+            }
+        };
+        let ts = now_iso();
+        let changed = self.conn.execute(
+            "UPDATE cases
+             SET assignee_id = ?1, status = 'active', agent_state = 'queued', gate_prompt = NULL,
+                 hermes_task_id = ?2, status_detail = ?3, updated_at = ?4
+             WHERE id = ?5 AND (hermes_task_id IS NULL OR hermes_task_id = '')",
+            params![
+                new_assignee,
+                card_id,
+                format!(
+                    "Dispatched to Hermes 1.0 ({card_id}) on {}'s laptop",
+                    actor.id
+                ),
+                ts,
+                case_id
+            ],
+        )?;
+        if changed == 0 {
+            anyhow::bail!(DbError::Conflict(format!(
+                "case '{case_id}' was linked to another card first"
+            )));
+        }
+        let updated = self.get_case_unchecked(case_id)?;
+        let ev = self.record_event(
+            &actor.id,
+            "hermes1.dispatched",
+            "case",
+            case_id,
+            serde_json::json!({
+                "hermes_task_id": card_id,
+                "profile": profile,
+                "bridge_actor": actor.id,
+            }),
+        )?;
+        Ok((updated, Some(ev)))
+    }
+
+    /// Mirrors what the linked card does onto the case. Never opens or closes a human gate by
+    /// itself: `review` and `running` quietly retire a gate whose card moved on without the human.
+    /// `409` when `card_id` is not the card linked to the case.
+    pub fn set_hermes_card_state(
+        &self,
+        actor: &Actor,
+        case_id: &str,
+        card_id: &str,
+        state: HermesCardState,
+    ) -> Result<(Case, Option<EventRecord>)> {
+        let case = self.get_case(actor, case_id)?;
+        if case.hermes_task_id.as_deref() != Some(card_id) {
+            anyhow::bail!(DbError::Conflict(format!(
+                "case '{case_id}' is not linked to card '{card_id}'"
+            )));
+        }
+        if case.status == Status::Closed {
+            return Ok((case, None));
+        }
+        let gated = case.agent_state == AgentState::BlockedOnHuman;
+        let own_hermes = if case.owner_id == actor.id {
+            "hermes".to_string()
+        } else {
+            person_hermes_id(&actor.id)
+        };
+        let ts = now_iso();
+        let (agent_state, detail) = match state {
+            HermesCardState::Running => (
+                AgentState::Running,
+                format!("Hermes 1.0 running ({card_id})"),
+            ),
+            HermesCardState::Review => (
+                AgentState::Running,
+                format!("Granskas av reviewer i Hermes 1.0 ({card_id})"),
+            ),
+            HermesCardState::Queued => {
+                // Only meaningful after a gate; a card that is merely ready changes nothing.
+                if !gated {
+                    return Ok((case, None));
+                }
+                (
+                    AgentState::Queued,
+                    format!("Unblocked in Hermes 1.0 ({card_id})"),
+                )
+            }
+        };
+        if case.agent_state == agent_state && case.status_detail == detail && !gated {
+            return Ok((case, None));
+        }
+        // The assignee is only touched when a gate (which hands the case to the human) is retired.
+        let assignee = if gated || actor_is_assignee(&case, actor) {
+            own_hermes
+        } else {
+            case.assignee_id.clone()
+        };
+        self.conn.execute(
+            "UPDATE cases
+             SET status = 'active', agent_state = ?1, gate_prompt = NULL, assignee_id = ?2,
+                 status_detail = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![agent_state.as_str(), assignee, detail, ts, case_id],
+        )?;
+        let updated = self.get_case_unchecked(case_id)?;
+        let ev = self.record_event(
+            &actor.id,
+            "hermes1.state",
+            "case",
+            case_id,
+            serde_json::json!({
+                "hermes_task_id": card_id,
+                "state": match state {
+                    HermesCardState::Queued => "queued",
+                    HermesCardState::Running => "running",
+                    HermesCardState::Review => "review",
+                },
+                "gate_retired": gated,
+            }),
+        )?;
+        Ok((updated, Some(ev)))
+    }
+}
+
+/// A human assignee (the case sits with a person, e.g. after a gate) never stays on a running card.
+fn actor_is_assignee(case: &Case, actor: &Actor) -> bool {
+    case.assignee_id == actor.id
 }

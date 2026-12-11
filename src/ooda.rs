@@ -1,5 +1,7 @@
 use crate::db::{Database, DbError, now_iso};
-use crate::models::{Actor, Document, EventRecord, FreshnessState, OodaFinding, OodaScanReport, Task};
+use crate::models::{
+    Actor, Document, EventRecord, FreshnessState, OodaFinding, OodaScanReport, Task,
+};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -75,17 +77,17 @@ impl Database {
         let case_id = self.existing_id("cases", input.case_id.as_deref())?;
         let ts = now_iso();
 
-        let (state, hash, size, verified, modified) =
-            match hash_file(Path::new(&input.file_path))? {
-                Some((h, sz, mtime)) => (
-                    FreshnessState::Fresh,
-                    Some(h),
-                    Some(sz),
-                    Some(ts),
-                    Some(mtime),
-                ),
-                None => (FreshnessState::Missing, None, None, None, None),
-            };
+        let (state, hash, size, verified, modified) = match hash_file(Path::new(&input.file_path))?
+        {
+            Some((h, sz, mtime)) => (
+                FreshnessState::Fresh,
+                Some(h),
+                Some(sz),
+                Some(ts),
+                Some(mtime),
+            ),
+            None => (FreshnessState::Missing, None, None, None, None),
+        };
 
         self.conn.execute(
             "INSERT INTO documents (
@@ -226,12 +228,14 @@ impl Database {
              WHERE ooda_doc_id = ?2 AND done = 0",
             params![ts, doc_id],
         )?;
-        self.conn.execute(
-            "UPDATE tasks
-             SET status = 'done', completed_at = ?1, result = 'BLAKE3 verified fresh'
-             WHERE ooda_doc_id = ?2 AND status NOT IN ('done', 'cancelled', 'archived')",
-            params![Utc::now().timestamp(), doc_id],
-        )?;
+        if self.has_hermes_tables() {
+            self.conn.execute(
+                "UPDATE tasks
+                 SET status = 'done', completed_at = ?1, result = 'BLAKE3 verified fresh'
+                 WHERE ooda_doc_id = ?2 AND status NOT IN ('done', 'cancelled', 'archived')",
+                params![Utc::now().timestamp(), doc_id],
+            )?;
+        }
 
         let updated = self.get_document(doc_id)?;
         let ev = self.record_event(
@@ -424,11 +428,13 @@ impl Database {
                          WHERE ooda_doc_id = ?2 AND done = 0",
                         params![ts, doc.id],
                     )?;
-                    self.conn.execute(
-                        "UPDATE tasks SET status = 'done', completed_at = ?1
-                         WHERE ooda_doc_id = ?2 AND status NOT IN ('done', 'cancelled', 'archived')",
-                        params![Utc::now().timestamp(), doc.id],
-                    )?;
+                    if self.has_hermes_tables() {
+                        self.conn.execute(
+                            "UPDATE tasks SET status = 'done', completed_at = ?1
+                             WHERE ooda_doc_id = ?2 AND status NOT IN ('done', 'cancelled', 'archived')",
+                            params![Utc::now().timestamp(), doc.id],
+                        )?;
+                    }
                 }
                 FreshnessState::Missing | FreshnessState::Stale => {
                     if target_state == FreshnessState::Missing {
@@ -505,7 +511,10 @@ impl Database {
         let ts = now_iso();
         let org_id = self.resolve_doc_org_id(doc);
         let hermes_persona = if doc.default_assignee_id == "hermes" {
-            if doc.doc_kind == "spec" || doc.file_path.ends_with(".rs") || doc.file_path.ends_with(".qml") {
+            if doc.doc_kind == "spec"
+                || doc.file_path.ends_with(".rs")
+                || doc.file_path.ends_with(".qml")
+            {
                 "builder"
             } else {
                 "writer"
@@ -515,24 +524,36 @@ impl Database {
         };
 
         // Ensure a corresponding native Hermes 1.0 refresh card exists in `tasks` inside the unified koherent.db!
+        // E10c: a server database has no Hermes tables (cards live in each laptop's kanban.db);
+        // the Koherent checklist item below is still created, only the card is skipped.
+        let has_cards = self.has_hermes_tables();
         let idem_key = format!("ooda:{}", doc.id);
-        let existing_hermes: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM tasks WHERE idempotency_key = ?1 AND status NOT IN ('done', 'cancelled', 'archived') LIMIT 1",
-                params![idem_key],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let existing_hermes: Option<String> = if has_cards {
+            self.conn
+                .query_row(
+                    "SELECT id FROM tasks WHERE idempotency_key = ?1 AND status NOT IN ('done', 'cancelled', 'archived') LIMIT 1",
+                    params![idem_key],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
         let is_git_doc = Path::new(&doc.file_path)
             .ancestors()
             .any(|a| a.join(".git").exists());
-        let gate_line = if is_git_doc { "Gate: required" } else { "Gate: none" };
+        let gate_line = if is_git_doc {
+            "Gate: required"
+        } else {
+            "Gate: none"
+        };
         let card_body = format!(
             "Reviews: critic\n{gate_line}\nOODA Document ID: `{}`\nFile Path: `{}`\nReason: {}\n\nAfter updating the file on disk, run `koherent --actor hermes doc verify {}`.",
             doc.id, doc.file_path, reason, doc.id
         );
-        if let Some(hid) = existing_hermes {
+        if !has_cards {
+            // no kanban table on this host
+        } else if let Some(hid) = existing_hermes {
             let _ = self.conn.execute(
                 "UPDATE tasks SET title = ?1, body = ?2, assignee = ?3 WHERE id = ?4",
                 params![title, card_body, hermes_persona, hid],
@@ -568,7 +589,11 @@ impl Database {
             return Ok(tid);
         }
 
-        let task_id = format!("ooda_{}_{}", doc.id, Utc::now().timestamp_millis() % 1_000_000);
+        let task_id = format!(
+            "ooda_{}_{}",
+            doc.id,
+            Utc::now().timestamp_millis() % 1_000_000
+        );
         let task = Task {
             id: task_id.clone(),
             case_id: doc.case_id.clone(),

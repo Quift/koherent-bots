@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod caldav;
 pub mod client;
 pub mod db;
