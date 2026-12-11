@@ -51,6 +51,32 @@ Built strictly from Omarchy's official C++/Qt6 Quick scaffold (`omarchy-make-app
 - NAS backup (`koherent storage backup`) can run from the laptop against the Zyxel share once it is mounted there.
 - **Revisit trigger:** a dedicated always-on machine capable of local LLM inference. That is when hosting DB + Hermes centrally (with a REST client mode, `KOHERENT_URL`) becomes worth it.
 
+> **Superseded 2026-12-11 by §2c.**
+
+---
+
+## 2c. Architecture Decision (2026-12-11): the living room Lenovo becomes the backend (option B)
+
+**Decision (Pierre-Emil, 2026-12-11):** the living room Lenovo (IdeaPad Y510P, i7-4700MQ, 16 GB, Samsung 850 EVO, wired LAN `192.168.1.247`, `ssh vardagsrum`, user `pierre`) becomes the single writable primary for the **Koherent** tables and feeds both laptops (Pierre-Emil and Solveig) with cases, queue, calendar, notifications and later the library. **Hermes kanban stays on each laptop** in a local `kanban.db`; the bridge talks to the server over REST (option B).
+
+**Why §2b no longer holds:**
+- The "LLM-capable machine" trigger was a mistake: Hermes calls a cloud API, so the host only needs to keep SQLite and `koherentd`, which use 19 MB RSS (shadow test against a DB copy on the server, 2026-12-11).
+- Two laptops with their own `koherent.db` cannot share projects: `visibility = shared` (351/367 cases) only means something if both read the same DB.
+- Hardware verified in server mode (`tv off`: nouveau unloaded, both GT 755M in D3hot via `setpci`, turbo off, power-saver): 49–52 °C, 0.1–0.4 % CPU, 1.8 GB RAM, steady for 1.5 h.
+
+**Why B (per-laptop kanban) and not one shared Hermes hub:** Hermes kanban has no per-person visibility. Pierre-Emil's client cards must not show up in Solveig's kanban. `koherent.db` already has `owner_id` + `private/shared` + orgs, so the separation belongs on the server and each laptop's Hermes only receives what its person may see.
+
+**Consequences:**
+- `koherent.db` on the P52 stays primary until E10b + E10c pass review. Cutover is a human-gated move day with `.backup` first and a written rollback (copy the DB back, re-enable the laptop timers).
+- `koherent gcal sync` moves to the server at cutover (one host per Google account) and is disabled on the P52 at the same moment.
+- Laptops become clients: CLI with `KOHERENT_URL` + token, `koherent watch` writes `bar-<actor>.json` / `calendar-<actor>.ics` locally from SSE, `koherent-app` works through the CLI.
+- The Hermes tables (`tasks`, `task_events`, `task_comments`) leave the shared file: each laptop keeps its own `kanban.db` (`HERMES_KANBAN_DB`), and `hermes1.rs` syncs cases over REST.
+- LAN-only to start: `koherentd` on `192.168.1.0/24` with bearer tokens (ufw), no public domain yet. TLS/Caddy for `work.koherent.se` comes later.
+- Known weakness: the root disk is LUKS. After a power cut the server waits for the passphrase at the console until remote unlock (dropbear in initramfs) is set up. That is done with Pierre-Emil at home, never remotely.
+- Do not touch on the server: `/usr/local/bin/tv`, `tv-keyboard-watch.service`, `hermes-gateway.service`, `~/.local/bin/halsologg` (health log, `~/.local/state/halsologg/halsologg.csv`).
+- Follow-up E11: thin the Obsidian vault (≈5,900 md files) by moving state and logs (books, briefings, journaling, planning) into DB entries on the server. Syncthing stays for what remains of the vault.
+- Etapper: E10a (server primary), E10b (client mode), E10c (Hermes bridge over REST), E11 (vault to DB). Cases in `~/Documents/Pierre-Emil/planning/cases/2026-12-11-koherent-bots-e10*.md` / `-e11-*.md`.
+
 ---
 
 ## 3. Acceptance Gate ("Klart när")
