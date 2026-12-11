@@ -96,7 +96,7 @@ Täcker E10b:s vardagskommandon: `summary` ✓, `queue` ✓, `next` ✓, `now` �
 
 - `GET /documents` filtreras med ärendets/projektets synlighet (tidigare returnerades alla).
 - `POST /notifications/{id}/dismiss` och `ack-desktop` kräver att notisen är adresserad till anroparen.
-- `POST /hermes/sync|reply` och `POST /cases/{id}/hermes` svarar `501` på servern (`"hermes bridge runs on the laptop (E10c)"`) om inte `KOHERENT_SERVER_HERMES=1` är satt. Annars skulle en LAN-token skriva i serverns egen `~/.hermes/kanban.db`. E10c ersätter dem.
+- `POST /hermes/sync|reply` och `POST /cases/{id}/hermes` svarar `501` på servern (`"hermes bridge runs on the laptop (E10c)"`) om inte `KOHERENT_SERVER_HERMES=1` är satt. Annars skulle en LAN-token skriva i serverns egen `~/.hermes/kanban.db`. E10c ersatte dem och tog bort dem helt (§E10c.3).
 - `KOHERENT_NAS_COLD_DIR` och `KOHERENT_NAS_BACKUP_DIR` har standardvärden under `/mnt/nas/admin/koherent/` (tidigare `/mnt/zyxel-nas/…` som aldrig fanns).
 
 ## E10a.3 Datamodell
@@ -214,36 +214,57 @@ Se E10b-kortet: paritetstest per kommando, watch-test (ändring → ny bar-fil <
 
 ---
 
-# E10c — Hermes-bryggan över REST (byggs i `wt/e10c-…`)
+# E10c — Hermes-bryggan över REST (`wt/e10c-hermes-rest`)
 
 ## E10c.1 Mål
 
-Varje laptop har sin egen Hermes kanban (`kanban.db`). Servern äger ärenden, kö, kalender och notiser. Bryggan synkar ärenden ↔ kort över REST och bär personens synlighet till den laptopens kanban.
+Varje laptop har sin egen Hermes kanban (`kanban.db`). Servern äger ärenden, kö, kalender och notiser. Bryggan (`src/bridge.rs`; `koherent hermes sync|dispatch|reply|on-exit` i klientläge) synkar ärenden ↔ kort över REST och bär personens synlighet till den laptopens kanban. Servern ser aldrig ett kort.
 
 ## E10c.2 Datamodell: delningen av Hermes-tabellerna
 
-Idag ligger Hermes kanban-tabeller **i samma fil** som Koherent (`HERMES_KANBAN_DB=…/koherent.db`; ADR e8):
+Före E10c låg Hermes kanban-tabeller **i samma fil** som Koherent (`HERMES_KANBAN_DB=…/koherent.db`; ADR e8):
 
 | Tabell | Ägare efter E10 |
 |---|---|
-| `actors`, `api_tokens`, `orgs`, `pillars`, `goals`, `contracts`, `projects`, `cases`, `case_checklists`, `case_deps`, `documents`, `document_deps`, `events`, `notifications`, `calendar_events`, `gcal_push_map`, `auth_states`, `web_sessions` | **Servern** (`koherent.db`, enda skrivare) |
-| `tasks`, `task_links`, `task_comments`, `task_events`, `task_runs`, `task_attachments`, `kanban_notify_subs` (Hermes kernel) | **Respektive laptop** (`~/.hermes/kanban.db`, Hermes egen fil; `HERMES_KANBAN_DB` pekar dit, inte på `koherent.db`) |
+| `actors`, `api_tokens`, `orgs`, `pillars`, `goals`, `contracts`, `projects`, `cases`, `case_checklists`, `case_deps`, `documents`, `document_deps`, `events`, `notifications`, `calendar_events`, `gcal_push_map`, `auth_states`, `web_sessions` m.fl. | **Servern** (`koherent.db`, enda skrivare) |
+| `tasks`, `task_links`, `task_comments`, `task_events`, `task_runs`, `task_attachments`, `kanban_notify_subs` (Hermes kernel) | **Respektive laptop** (`~/.hermes/kanban.db`; `HERMES_KANBAN_DB` pekar dit, inte på `koherent.db`) |
+| `koherent_bridge` (bryggans enda egna tillstånd: kort → ärende, öppen gate, avslutat) | **Respektive laptop**, i `kanban.db` |
 
 Regler:
 
-1. Servern slutar skapa/läsa Hermes-tabellerna (E10c tar bort dem ur `Database::init` för serverläge; befintliga rader i kopian rörs inte).
-2. Kort refererar till serverns ärende via `tasks.case_id` (text, ingen FK) och `idempotency_key = koherent:<case_id>` (som idag).
-3. Vid cutover flyttas Pierre-Emils befintliga kort (rader i `tasks*` ur P52:ans `koherent.db`) till hans `kanban.db` (`CUTOVER.md` steg 3b: `.backup` + `scripts/e10-split-kanban.py`, som kopierar Hermes-tabellerna med ursprunglig DDL och verifierar radantal). Solveigs laptop startar med tom kanban.
-4. Servern känner inte till kort. Allt serverns behov (gate, klar, claim) uttrycks som ärendeoperationer i §E10a.2.
+1. Servern skapar och läser inga Hermes-tabeller: `Database::open_server` (används av `koherent serve`) kör `init` utan dem. Rader som redan finns i en kopia rörs inte av servern; `scripts/e10c-split-db.py` lämnar dem utanför serverhalvan.
+2. Kort refererar till serverns ärende via `tasks.case_id` (text, ingen FK; de två FK:erna `tasks.case_id → cases` och `tasks.ooda_doc_id → documents` släpps vid delningen) och `idempotency_key`. Nyckeln är `koherent:<case_id>` för kort som bryggan skapar; orchestratorns kort har `koherent:<case_id>:<suffix>` och kopplas till ärendet via `cases.hermes_task_id` (`Bridge::resolve_case`).
+3. Servern känner inte till kort. Allt serverns behov (gate, klar, claim) uttrycks som ärendeoperationer.
+4. **Delningen** görs en gång vid cutover: `scripts/e10c-split-db.py` (`CUTOVER.md` steg 3b). Den tar en `.backup`-kopia av den gemensamma filen och skriver tre filer: serverns `koherent.db`, Pierre-Emils `kanban.db` (alla Hermes-rader, ursprunglig DDL, **id:n och idempotency-nycklar oförändrade**) och en tom `kanban.db` åt Solveig. Den verifierar per tabell antal + SHA-256 av raderna, att summan av rader före = efter (server + kanban.db), `PRAGMA foreign_key_check` tom och `integrity_check` ok i båda. Den skriver aldrig över något, lämnar ingenting efter ett misslyckande och är idempotent: en andra körning säger `unchanged` och ändrar inte en byte; avviker befintliga utdata från vad en ny delning skulle ge vägrar den (exit 1). Ersätter det tidigare `scripts/e10-split-kanban.py`.
 
 ## E10c.3 Bryggan
 
-- Körs på laptopen (`koherent hermes sync`, klientläge) med **personens token**, inte en agents. Synligheten blir därmed personens egen: ett privat ärende från den andra personen eller ett ärende i en org personen inte är medlem i når aldrig den laptopens kanban.
-- Server → kanban: ärenden synliga för personen och tilldelade en agentprofil (`assignee_id` ∈ Hermes-profilerna) i läge `redo` blir kort (`idempotency_key = koherent:<case_id>`), via `GET /queue`, `POST /next` och `GET /cases/{id}`.
-- Kanban → server: kort i `blocked` med strukturerad fråga → `POST /cases/{id}/gate`; `done` med resultat → `POST /cases/{id}/close`; `review` öppnar **ingen** gate (reviewer-profilen äger det).
-- `koherent hermes reply` går via `POST /cases/{id}/resolve-gate` och skriver kortets kommentar lokalt.
-- Serverns `/hermes/*`-endpoints (501 från E10a) tas bort när bryggan är klar.
+- Körs på laptopen med **personens token** (`KOHERENT_URL` + `~/.config/koherent/token`), inte en agents. Bryggan vägrar en agenttoken och en gemensam `koherent.db` (annars skulle den skriva Hermes-kort i serverns fil). Synligheten blir därmed personens egen: ett privat ärende från den andra personen eller ett ärende i en org personen inte är medlem i når aldrig den laptopens kanban.
+- **Urvalsregel (`bridge::selects_case`):** laptopen kör ärenden som personen **äger**, plus delade ärenden som uttryckligen är tilldelade personens **egen Hermes** (`hermes-<person>`; agentaktörer som `Database::init` skapar: `hermes-pierre-emil`, `hermes-solveig`). Ett ärende som bara syns i kön (någon annans delade ärende, org-löst eller inte, tilldelat en generisk agent) stannar på ägarens laptop. Servern upprätthåller samma regel på `hermes-link` (`Database::bridge_may_run`), så en modifierad klient kan inte heller ta ett ärende: 403.
+- Server → kanban: urvalet ur `GET /queue` + `GET /cases/{id}` i läge `redo` blir kort (`idempotency_key = koherent:<case_id>`). Efter att kortet skapats anropar bryggan `POST /cases/{id}/hermes-link {card_id, profile, assignee}` så att ärendet pekar på kortet (`hermes_task_id`; första laptopen vinner, ett annat kort ger 409). Ärenden i inaktiva orgs dispatchas inte. `POST /next` används **inte**: det skulle tilldela/claima åt personen utan att något kort finns.
+- Kanban → server: kort i `blocked` med fråga → `POST /cases/{id}/gate` (+ en låg, förkvitterad panelnotis åt personen); `done` med resultat → `POST /cases/{id}/close`; kort i `review` → `POST /cases/{id}/hermes-state {card_id, state:"review"}` och **ingen** gate (reviewer-profilen äger det); `running` → `state:"running"`.
+- Server → kanban (svar): ett gate som besvarats på servern blir en kommentar på kortet och status `ready`. `koherent hermes reply` går via `POST /cases/{id}/resolve-gate` och skriver kortets kommentar lokalt.
+- Kort utan ärende (skapade för hand i Hermes) blir ett **privat ärende** åt personen (`POST /cases`, `visibility: private`), aldrig delat.
+- API-tillägg: `POST /cases/{id}/hermes-link` och `POST /cases/{id}/hermes-state`. De gamla `/hermes/sync`, `/hermes/reply` och `POST /cases/{id}/hermes` (501 från E10a) är **borttagna**.
+- Nätverksfel mot servern avbryter inte bryggan: kortet ligger kvar, `cases_unreachable` räknas i rapporten och nästa tick tar det.
 
 ## E10c.4 Klart när
 
 Se E10c-kortet. Minst: två laptoppar mot samma server ger varsin kanban med bara sin persons ärenden; ett gate från en laptop syns i den andras `summary` bara om ärendet är delat.
+
+**Status 2026-12-11 (`wt/e10c-hermes-rest`, byggd ovanpå E10b `26697bb`): uppfyllt.** Bevis:
+
+- `tests/e10c_split.rs`: delningen flyttar varje rad en gång (radsumma före = efter, id:n och nycklar bevarade, `foreign_key_check` tom i båda, en andra körning byte-identisk); vägrar skriva över och lämnar inget efter ett fel.
+- `tests/e10c_bridge.rs` (live `koherent serve` på en kopia, två personer med var sin token och kanban):
+  - `selection_rule_owner_or_own_hermes` och `two_laptops_get_only_their_persons_cards`: Solveigs brygga får inga av Pierre-Emils privata ärenden eller ärenden i orgs hon inte är medlem i; hon får ett delat ärende tilldelat `hermes-solveig`.
+  - `server_refuses_to_link_a_case_that_is_not_the_callers`: 403 på serversidan.
+  - `roundtrip_dispatch_blocked_review_reply_done`: dispatch → kort, blocked → gate på servern, review → ingen gate, svar → kortet `ready`, done → ärendet stängt.
+  - kort utan ärende → privat ärende; manuell dispatch; vägran mot gemensam db och agenttoken; en serverdatabas har inga Hermes-tabeller men skannar fortfarande dokument.
+- Mutanter (`scripts/e10c-mutants.sh`, återställer filerna själv; alla fem fälls): M1 klientens urvalsfilter borttaget → `selection_rule_owner_or_own_hermes`; M2 serverns ägarkontroll borttagen → `server_refuses_to_link_a_case_that_is_not_the_callers`; M3 båda borta → `two_laptops_get_only_their_persons_cards`; M4 review öppnar gate → `roundtrip_…`; M5 importerade kort delas → `a_card_without_a_case_becomes_a_private_case_of_its_person`.
+- `scripts/e10c-prove-on-copy.sh` (färsk `.backup`-kopia av den skarpa databasen, som bara läses): 4369 rader = 3213 server + 1156 kanban, `foreign_key_check` tom i server, Pierre-Emils och Solveigs kanban, andra körningen byte-identisk, en brygga per person mot en loopback-server: 0 kort på Solveigs laptop för ärenden hon varken äger eller fått, 0 av Pierre-Emils privata ärenden.
+- `tests/e10c_plugin.rs` + `tests/hermes_plugin/test_remote_mode.py`: pluginets fjärrläge och `deploy/install-hermes-plugin.sh` (torrkörning som standard, idempotent).
+
+**Medvetet inte gjort (följdarbeten):**
+1. En laptop fryser inte redan skapade kort för en org som sedan blivit inaktiv; bryggan hoppar bara över dispatch för inaktiva orgs.
+2. `koherent watch` (E10b) slår inte ihop lokala kanban-kort i `bar-<actor>.json`; baren visar serverns ärenden.
+3. Pluginet installeras inte av E10c; `deploy/install-hermes-plugin.sh` levereras och körs av Pierre-Emil i `CUTOVER.md` steg 8b.

@@ -52,29 +52,43 @@ P52$ for p in ~/.hermes/profiles/*/; do ls "$p"gateway.pid 2>/dev/null; done    
 Kontroll att ingen håller databasen öppen: `P52$ fuser -v ~/.local/share/koherent/koherent.db 2>&1` ska inte visa någon skrivande process
 (`koherent-app`/barens läsare är OK; stäng dem annars). Från och med nu är P52:ans databas **fryst**; den är rollback-källan.
 
-## 2. `.backup`, kontroll, kopia till servern
+## 2. `.backup` och kontroll (kopian skickas först efter delningen i steg 3)
 
 ```
 P52$ sqlite3 ~/.local/share/koherent/koherent.db ".backup '$CUT/koherent-cutover.db'"
 P52$ sqlite3 $CUT/koherent-cutover.db "PRAGMA integrity_check; select count(*) from cases; select count(*) from tasks;"   # ok + samma siffror som i 0.6
 P52$ sum=$(python3 -c "import hashlib,sys; print(hashlib.sha256(open('$CUT/koherent-cutover.db','rb').read()).hexdigest())"); echo $sum
-P52$ scp $CUT/koherent-cutover.db vardagsrum:koherent-cutover.db
-SRV$ sha256sum ~/koherent-cutover.db            # ska vara samma hash som ovan
 ```
+Kopian skickas **inte** till servern här: den innehåller Hermes-tabellerna (kort, kommentarer) som servern inte ska ha. Först delas den i steg 3, sedan skickas serverhalvan (3b).
 **Aldrig `cp` av den levande filen** (WAL). Alltid `.backup`.
 När databasen är installerad på servern (steg 4) och verifierad (steg 5) raderas kopiorna med full data på servern: `SRV$ shred -u ~/koherent-cutover.db` samt `SRV$ shred -u ~/koherent-e10a/copy.db` (skuggkopian från E10a, om den finns kvar). `$CUT` på P52:an är den frysta rollbackkällan och sparas enligt slutet av steg 10.
 
 ## 3. Dela Hermes-tabellerna (alternativ B: varje laptop har egen `kanban.db`)
 
-3a. Servern behåller Koherent-tabellerna; Hermes-tabellerna i serverkopian rörs inte (servern använder dem inte, E10c.2).
+3a. Servern ska ha **bara** Koherent-tabellerna. Det görs av delningen i 3b: serverhalvan innehåller inga Hermes-tabeller (E10c.2). Det är serverhalvan som skickas till servern, under namnet `~/koherent-cutover.db` så att steg 4 gäller oförändrat.
 
-3b. Pierre-Emils kort flyttas till hans egen `kanban.db` (`scripts/e10-split-kanban.py` kopierar de sju Hermes-tabellerna med ursprunglig DDL, kontrollerar radantal och `integrity_check`, och vägrar skriva över en befintlig fil):
+3b. Dela den frysta `.backup`-kopian i tre filer med `scripts/e10c-split-db.py`: serverns `koherent.db`, Pierre-Emils `kanban.db` (alla Hermes-rader, ursprunglig DDL, id:n och idempotency-nycklar oförändrade) och en tom `kanban.db` åt Solveig. Skriptet vägrar en levande WAL-databas, skriver aldrig över något och lämnar inget efter ett fel:
 ```
-P52$ cd $W && python3 scripts/e10-split-kanban.py $CUT/koherent-cutover.db $CUT/kanban-pierre-emil.db
-     # skriver radantal per tabell, sista raden: "ok: ..."
+P52$ cd $W && python3 scripts/e10c-split-db.py $CUT/koherent-cutover.db \
+       --server-out $CUT/koherent-cutover-server.db \
+       --kanban-out $CUT/kanban-pierre-emil.db \
+       --empty-kanban-out $CUT/kanban-solveig.db
+     # skriver radantal per tabell; sista raderna: "rows before: N / rows after: N (server S + kanban K)",
+     # "foreign_key_check: empty in both", "integrity_check: ok in both", "result: created"
+P52$ python3 scripts/e10c-split-db.py $CUT/koherent-cutover.db --server-out $CUT/koherent-cutover-server.db \
+       --kanban-out $CUT/kanban-pierre-emil.db --empty-kanban-out $CUT/kanban-solveig.db | tail -1
+     # andra körningen: "result: unchanged" (ändrar inte en byte)
 ```
-Rehearsal (kört 2026-12-11 på en kopia): tasks 18, task_links 11, task_comments 36, task_events 459, task_runs 38 → ok.
-Solveigs laptop startar med tom kanban (Hermes skapar den själv vid första körning).
+Godkänn bara om `rows before` = server + kanban, båda `foreign_key_check` är tomma och andra körningen säger `unchanged`. Rehearsal (E10c, färsk kopia 2026-12-11): 4369 rader = 3213 server + 1156 kanban (tasks 18), `foreign_key_check` tom, andra körningen byte-identisk; `scripts/e10c-prove-on-copy.sh` upprepar hela provet mot en kopia.
+
+Skicka sedan **serverhalvan** (inte hela kopian) till servern och kontrollera hashen:
+```
+P52$ sum=$(python3 -c "import hashlib; print(hashlib.sha256(open('$CUT/koherent-cutover-server.db','rb').read()).hexdigest())"); echo $sum
+P52$ scp $CUT/koherent-cutover-server.db vardagsrum:koherent-cutover.db
+SRV$ sha256sum ~/koherent-cutover.db            # ska vara samma hash som ovan
+SRV$ sqlite3 ~/koherent-cutover.db "select count(*) from sqlite_master where name in ('tasks','task_events','task_comments','task_links','task_runs','task_attachments','kanban_notify_subs')"   # ska vara 0
+```
+Pierre-Emils `kanban.db` stannar på P52:an (steg 9). Solveigs laptop får en tom `kanban.db` (`$CUT/kanban-solveig.db`, eller låt Hermes skapa den vid första körning).
 
 3c. Peka om Hermes på P52 (görs i steg 9, efter att servern svarar): `~/.hermes/kanban.db` är idag en **symlänk** till `koherent.db`; den ersätts med riktiga filen, och `HERMES_KANBAN_DB` i `~/.hermes/.env` (rad `HERMES_KANBAN_DB=…/koherent.db`) ska peka på `~/.hermes/kanban.db`.
 
@@ -179,6 +193,23 @@ SRV$ systemctl --user start koherent-gcal-sync.service; journalctl --user -u koh
 Kontroll: Google-kalendern "Koherent" har inga dubbletter; `curl … /api/v1/gcal/events` listar händelser. På P52:an förblir `koherent-gcal-sync.timer` **disabled** (och `systemctl --user mask koherent-gcal-sync.timer` så ingen startar den av misstag).
 `koherentd` skriver `bar-<actor>.json` och `calendar-<actor>.ics` i `/var/lib/koherent/`; baren och Intemporel på laptoparna läser dem via klientläget (E10b.4), inte via fil.
 
+## 8b. Hermes-pluginet installeras (E10c; körs på **varje laptop**, av Pierre-Emil)
+
+Pluginet (`hermes-plugin/`: `koherent_sync`, `koherent_notify`, hooks `on_kanban_dispatch_tick` och `on_kanban_worker_exited`) har ett fjärrläge: med `KOHERENT_URL` satt kör det bryggan (`koherent hermes sync`) som laptopens **person** (token i `~/.config/koherent/token`) mot servern, och Hermes behåller sin egen `kanban.db`. Det levereras med `deploy/install-hermes-plugin.sh`, som **inte har körts** av E10c: den är torrkörning som standard och rör aldrig `kanban.db`, `HERMES_KANBAN_DB` eller någon konfigfil.
+```
+P52$ cd $W && deploy/install-hermes-plugin.sh              # torrkörning: listar vad som skulle kopieras, ändrar inget
+P52$ deploy/install-hermes-plugin.sh --apply               # kopierar __init__.py + plugin.yaml till ~/.hermes/plugins/koherent/
+                                                           # och ~/.hermes/profiles/*/plugins/koherent/ (alla profiler), tar bort __pycache__
+P52$ deploy/install-hermes-plugin.sh                       # ska nu säga "0 changes (dry-run; …)"
+```
+Solveigs laptop: samma tre rader (med `HERMES_HOME` om hennes Hermes ligger annorstädes). Skillen (`sync/hermes/skills/koherent/SKILL.md`) behöver ingen synkning: varje profils `skills/` är en symlänk till valvets.
+
+Kontroll (efter steg 9, när `KOHERENT_URL` och token finns och Hermes startats om):
+```
+P52$ KOHERENT_URL=http://192.168.1.247:8787 koherent --json hermes sync    # rapport utan fel; körs som personen från token
+```
+Bryggan vägrar en agenttoken och en `kanban.db` som i själva verket är den gemensamma `koherent.db` (alltså om `HERMES_KANBAN_DB` fortfarande pekar dit efter steg 3c). Ärenden måste tilldelas personens egen Hermes (`hermes-pierre-emil` / `hermes-solveig`) för att bli kort; privata ärenden hos den andra personen når aldrig laptopen.
+
 ## 9. Peka om laptoparna
 
 P52:an (E10b/E10c):
@@ -191,7 +222,7 @@ P52$ echo 'export KOHERENT_URL=http://192.168.1.247:8787' >> ~/.config/environme
 P52$ systemctl --user start hermes-gateway.service hermes-dashboard.service
 P52$ koherent --json summary | head -c 300     # ska svara från servern, inte lokalt
 ```
-Solveigs laptop: installera `koherent`-binären, token enligt steg 7, `KOHERENT_URL`, tom `~/.hermes/kanban.db` (Hermes skapar den). Starta hennes bar/app.
+Solveigs laptop: installera `koherent`-binären, token enligt steg 7, `KOHERENT_URL`, tom `~/.hermes/kanban.db` (Hermes skapar den, eller `$CUT/kanban-solveig.db` från steg 3b) och Hermes-pluginet enligt steg 8b. Starta hennes bar/app.
 
 ## 10. Slutverifiering (alla ska vara gröna innan P52-databasen får lämnas)
 
