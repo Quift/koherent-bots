@@ -1,9 +1,10 @@
 [Unit]
-Description=Hourly Koherent Backup to Zyxel NAS
+Description=Hourly Koherent backup to the NAS
 
 [Timer]
 OnCalendar=hourly
 Persistent=true
+RandomizedDelaySec=120
 
 [Install]
 WantedBy=timers.target

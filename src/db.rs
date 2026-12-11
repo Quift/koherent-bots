@@ -1844,22 +1844,14 @@ impl Database {
             .cloned()
             .collect();
 
+        // Only documents the viewer may see are counted (E10a §1.3).
         let mut doc_health = DocHealthCounts::default();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT freshness_state, COUNT(*) FROM documents GROUP BY freshness_state")?;
-        let counts = stmt.query_map([], |row| {
-            let st: String = row.get(0)?;
-            let cnt: usize = row.get(1)?;
-            Ok((st, cnt))
-        })?;
-        for row in counts {
-            let (st, cnt) = row?;
-            doc_health.total += cnt;
-            match FreshnessState::from_str(&st).unwrap_or(FreshnessState::Missing) {
-                FreshnessState::Fresh => doc_health.fresh += cnt,
-                FreshnessState::Stale => doc_health.stale += cnt,
-                FreshnessState::Missing => doc_health.missing += cnt,
+        for d in self.list_documents_for(viewer, None)? {
+            doc_health.total += 1;
+            match d.freshness_state {
+                FreshnessState::Fresh => doc_health.fresh += 1,
+                FreshnessState::Stale => doc_health.stale += 1,
+                FreshnessState::Missing => doc_health.missing += 1,
             }
         }
 

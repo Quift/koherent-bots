@@ -1,10 +1,12 @@
 [Unit]
-Description=Koherent OODA Document Freshness Scan & 7-Day Cold Media Sweep
+Description=Koherent OODA document freshness scan and 7-day cold media sweep
 After=koherentd.service
 
+# NOT enabled by the installer (use --with-ooda): it reads documents and project folders of the
+# vault, which does not exist on the server before E11.
 [Service]
 Type=oneshot
-User=pierre-emil
-EnvironmentFile=-/etc/koherent/koherent.env
+User=@KOHERENT_USER@
+EnvironmentFile=/etc/koherent/koherent.env
 ExecStart=/usr/local/bin/koherent --actor system ooda scan
 ExecStartPost=/usr/local/bin/koherent --actor system storage sweep --grace-days 7

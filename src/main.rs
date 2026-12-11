@@ -503,7 +503,7 @@ enum OrgCommands {
         #[arg(
             long,
             env = "KOHERENT_NAS_COLD_DIR",
-            default_value = "/mnt/zyxel-nas/koherent-cold"
+            default_value = koherent::storage::DEFAULT_NAS_COLD_DIR
         )]
         nas_cold_dir: PathBuf,
     },
@@ -517,7 +517,7 @@ enum StorageCommands {
         #[arg(
             long,
             env = "KOHERENT_NAS_COLD_DIR",
-            default_value = "/mnt/zyxel-nas/koherent-cold"
+            default_value = koherent::storage::DEFAULT_NAS_COLD_DIR
         )]
         nas_cold_dir: PathBuf,
         #[arg(long, default_value_t = DEFAULT_HEAVY_THRESHOLD_BYTES)]
@@ -532,7 +532,7 @@ enum StorageCommands {
         #[arg(
             long,
             env = "KOHERENT_NAS_COLD_DIR",
-            default_value = "/mnt/zyxel-nas/koherent-cold"
+            default_value = koherent::storage::DEFAULT_NAS_COLD_DIR
         )]
         nas_cold_dir: PathBuf,
         #[arg(long, default_value_t = 7)]
@@ -547,11 +547,14 @@ enum StorageCommands {
         #[arg(
             long,
             env = "KOHERENT_NAS_BACKUP_DIR",
-            default_value = "/mnt/zyxel-nas/koherent-backups"
+            default_value = koherent::storage::DEFAULT_NAS_BACKUP_DIR
         )]
         nas_backup_dir: PathBuf,
         #[arg(long)]
         watch: Vec<PathBuf>,
+        /// Keep the newest N timestamped snapshots on the NAS (0 = keep all)
+        #[arg(long, default_value_t = koherent::storage::DEFAULT_BACKUP_KEEP)]
+        keep: usize,
     },
 }
 
@@ -568,6 +571,11 @@ async fn main() -> Result<()> {
         allow_local_dev,
     } = cli.command
     {
+        if allow_local_dev.is_some() && !koherent::server::bind_is_loopback(&bind) {
+            anyhow::bail!(
+                "--allow-local-dev is only allowed on a loopback --bind (got {bind}): it would give the whole network that actor"
+            );
+        }
         // Ensure DB exists and schema is migrated before accepting connections.
         let _ = Database::open(&cli.db)?;
         let state = Arc::new(AppState::new(cli.db.clone(), allow_local_dev));
@@ -1055,8 +1063,9 @@ async fn main() -> Result<()> {
             StorageCommands::Backup {
                 nas_backup_dir,
                 watch,
+                keep,
             } => {
-                let rep = db.run_hourly_nas_backup(&actor, &nas_backup_dir, &watch)?;
+                let rep = db.run_nas_backup(&actor, &nas_backup_dir, &watch, keep)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {

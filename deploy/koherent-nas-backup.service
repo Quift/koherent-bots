@@ -1,9 +1,21 @@
 [Unit]
-Description=Koherent Hourly Online SQLite & Products Backup to Zyxel NAS
+Description=Koherent hourly SQLite backup to the NAS (BLAKE3-verified, pruned)
 After=network-online.target
+# Pulls in the x-systemd.automount of the NAS share.
+RequiresMountsFor=/mnt/nas/admin
 
 [Service]
 Type=oneshot
-User=pierre-emil
-EnvironmentFile=-/etc/koherent/koherent.env
-ExecStart=/usr/local/bin/koherent --actor system storage backup --watch /home/pierre-emil/Documents/Pierre-Emil/products --watch /home/pierre-emil/Documents/Pierre-Emil/knowledge --watch /home/pierre-emil/Documents/Pierre-Emil/journaling
+User=@KOHERENT_USER@
+EnvironmentFile=/etc/koherent/koherent.env
+# Snapshot (VACUUM INTO, staged locally) -> /mnt/nas/admin/koherent/backups/db/koherent-<stamp>.db
+# + .blake3; keeps the newest 168 (a week of hourlies). The vault stays on the laptops (Syncthing),
+# so there are no --watch directories on the server.
+ExecStart=/usr/local/bin/koherent --actor system storage backup
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# "-" = ignore a missing path (NAS share not mounted) instead of failing with 226/NAMESPACE.
+ReadWritePaths=/var/lib/koherent -/mnt/nas/admin

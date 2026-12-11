@@ -9,6 +9,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_HEAVY_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
+
+/// E10a: where cold media and DB backups go on the living room server. `/mnt/nas/admin` is the
+/// real CIFS automount of the NAS326 `admin` share; override with `KOHERENT_NAS_COLD_DIR` /
+/// `KOHERENT_NAS_BACKUP_DIR`.
+pub const DEFAULT_NAS_COLD_DIR: &str = "/mnt/nas/admin/koherent/cold";
+pub const DEFAULT_NAS_BACKUP_DIR: &str = "/mnt/nas/admin/koherent/backups";
+/// Newest DB snapshots kept by `storage backup` (hourly timer, so 168 = one week).
+pub const DEFAULT_BACKUP_KEEP: usize = 168;
 pub const COLD_MANIFEST_FILENAME: &str = ".koherent-cold.json";
 
 const ALWAYS_LOCAL_EXTENSIONS: &[&str] = &[
@@ -436,26 +444,59 @@ impl Database {
         nas_backup_root: &Path,
         watched_dirs: &[PathBuf],
     ) -> Result<BackupReport> {
+        self.run_nas_backup(actor, nas_backup_root, watched_dirs, DEFAULT_BACKUP_KEEP)
+    }
+
+    /// [`Self::run_hourly_nas_backup`] with an explicit retention: the newest `keep` timestamped
+    /// snapshots (`koherent-YYYYMMDD-HHMMSS.db` + `.blake3`) stay, older ones are removed.
+    /// `koherent-latest.db*` is never pruned. `keep == 0` disables pruning.
+    ///
+    /// E10a: the snapshot is first written to a local staging file (never `VACUUM INTO` straight
+    /// onto a CIFS mount, where SQLite locking is unreliable) and then copied to the NAS with a
+    /// BLAKE3 check. Each snapshot gets its own `.blake3` sidecar.
+    pub fn run_nas_backup(
+        &self,
+        actor: &Actor,
+        nas_backup_root: &Path,
+        watched_dirs: &[PathBuf],
+        keep: usize,
+    ) -> Result<BackupReport> {
         let db_dir = nas_backup_root.join("db");
         fs::create_dir_all(&db_dir)?;
 
         let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-        let snap_path = db_dir.join(format!("koherent-{stamp}.db"));
-        if snap_path.exists() {
-            fs::remove_file(&snap_path)?;
+        let staging_dir = self
+            .snapshot_dir
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("backup-staging");
+        fs::create_dir_all(&staging_dir)?;
+        let staged = staging_dir.join(format!("koherent-{stamp}.db"));
+        if staged.exists() {
+            fs::remove_file(&staged)?;
         }
-        let escaped = snap_path.display().to_string().replace('\'', "''");
+        let escaped = staged.display().to_string().replace('\'', "''");
         self.conn
             .execute_batch(&format!("VACUUM INTO '{escaped}';"))
-            .with_context(|| format!("SQLite VACUUM INTO failed for {}", snap_path.display()))?;
+            .with_context(|| format!("SQLite VACUUM INTO failed for {}", staged.display()))?;
 
-        let (db_blake3, db_size) = stream_blake3_and_size(&snap_path)?;
+        let (db_blake3, db_size) = stream_blake3_and_size(&staged)?;
+        let snap_path = db_dir.join(format!("koherent-{stamp}.db"));
+        atomic_copy_and_verify(&staged, &snap_path, &db_blake3, db_size)?;
+        fs::write(
+            db_dir.join(format!("koherent-{stamp}.db.blake3")),
+            format!("{db_blake3}  koherent-{stamp}.db\n"),
+        )?;
         let latest_path = db_dir.join("koherent-latest.db");
-        atomic_copy_and_verify(&snap_path, &latest_path, &db_blake3, db_size)?;
+        atomic_copy_and_verify(&staged, &latest_path, &db_blake3, db_size)?;
         fs::write(
             db_dir.join("koherent-latest.db.blake3"),
             format!("{db_blake3}  koherent-latest.db\n"),
         )?;
+        let _ = fs::remove_file(&staged);
+        if keep > 0 {
+            prune_snapshots(&db_dir, keep)?;
+        }
 
         let mut used_restic = false;
         let mut files_synced = 0usize;
@@ -529,4 +570,39 @@ impl Database {
         )?;
         Ok(report)
     }
+}
+
+/// `koherent-YYYYMMDD-HHMMSS.db` (and nothing else, in particular not `koherent-latest.db`).
+fn is_timestamped_snapshot(name: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix("koherent-")
+        .and_then(|n| n.strip_suffix(".db"))
+    else {
+        return false;
+    };
+    let b = stamp.as_bytes();
+    b.len() == 15
+        && b[8] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 8 || c.is_ascii_digit())
+}
+
+/// Keeps the newest `keep` timestamped snapshots in `db_dir`, deleting older ones and their
+/// `.blake3` sidecars. Returns the names that were removed.
+pub fn prune_snapshots(db_dir: &Path, keep: usize) -> Result<Vec<String>> {
+    let mut names: Vec<String> = fs::read_dir(db_dir)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_timestamped_snapshot(n))
+        .collect();
+    names.sort();
+    names.reverse(); // newest first (the stamp sorts chronologically)
+    let mut removed = Vec::new();
+    for old in names.into_iter().skip(keep) {
+        fs::remove_file(db_dir.join(&old))?;
+        let _ = fs::remove_file(db_dir.join(format!("{old}.blake3")));
+        removed.push(old);
+    }
+    Ok(removed)
 }

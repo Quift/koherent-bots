@@ -12,7 +12,8 @@ use crate::oidc::{
     resolve_actor_from_claims,
 };
 use crate::ooda::NewDocument;
-use crate::storage::DEFAULT_HEAVY_THRESHOLD_BYTES;
+use crate::queue::{Lane, QueueFilter, StateFilter, UndependTarget};
+use crate::storage::{self, DEFAULT_HEAVY_THRESHOLD_BYTES};
 use crate::webapp::{INDEX_HTML, PWA_ICON_SVG, PWA_MANIFEST_JSON, PWA_SW_JS};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -21,7 +22,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -121,6 +122,41 @@ impl IntoResponse for ApiError {
     }
 }
 
+impl DbError {
+    fn into_api(self) -> ApiError {
+        ApiError::from(anyhow::Error::new(self))
+    }
+}
+
+/// E10a: the Hermes bridge endpoints write into `~/.hermes/kanban.db` of whatever machine runs
+/// the daemon. On the living room server that file belongs to the server's own Hermes gateway,
+/// so a LAN token must not reach it. E10c replaces these endpoints.
+fn server_hermes_enabled() -> bool {
+    std::env::var("KOHERENT_SERVER_HERMES").is_ok_and(|v| v == "1")
+}
+
+fn require_server_hermes() -> Result<(), ApiError> {
+    if server_hermes_enabled() {
+        return Ok(());
+    }
+    Err(ApiError {
+        status: StatusCode::NOT_IMPLEMENTED,
+        message: "hermes bridge runs on the laptop (E10c); set KOHERENT_SERVER_HERMES=1 to enable it on this server"
+            .to_string(),
+    })
+}
+
+/// True when `bind` (`host:port`) listens on loopback only.
+pub fn bind_is_loopback(bind: &str) -> bool {
+    let host = bind.rsplit_once(':').map_or(bind, |(h, _)| h);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         // Webapp & GrapheneOS PWA assets
@@ -152,6 +188,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/cases/{id}/resolve-gate", post(resolve_gate_handler))
         .route("/api/v1/cases/{id}/hermes", post(dispatch_hermes_handler))
         .route("/api/v1/cases/{id}/close", post(close_case_handler))
+        // E10a: priority queue (E9) over REST
+        .route("/api/v1/queue", get(queue_handler))
+        .route("/api/v1/next", post(next_handler))
+        .route("/api/v1/rank/case/{id}", post(rank_case_handler))
+        .route("/api/v1/rank/project/{id}", post(rank_project_handler))
+        .route("/api/v1/cases/{id}/depend", post(depend_handler))
+        .route("/api/v1/cases/{id}/undepend", post(undepend_handler))
+        .route("/api/v1/cases/{id}/schedule", post(schedule_handler))
+        .route("/api/v1/cases/{id}/unschedule", post(unschedule_handler))
+        .route("/api/v1/gcal/events", get(gcal_events_handler))
+        .route("/api/v1/orgs", get(list_orgs_handler))
         .route("/api/v1/tasks/{id}/toggle", post(toggle_task_handler))
         .route("/api/v1/documents", get(list_docs_handler).post(register_doc_handler))
         .route("/api/v1/documents/{id}/verify", post(verify_doc_handler))
@@ -159,6 +206,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/notify", post(send_notify_handler))
         .route("/api/v1/notifications", get(list_notifications_handler))
         .route("/api/v1/notifications/{id}/dismiss", post(dismiss_notification_handler))
+        .route(
+            "/api/v1/notifications/{id}/ack-desktop",
+            post(ack_notification_desktop_handler),
+        )
         .route("/api/v1/hermes/sync", post(hermes_sync_handler))
         .route("/api/v1/hermes/reply", post(hermes_reply_handler))
         .route("/api/v1/events/stream", get(sse_stream_handler))
@@ -419,7 +470,12 @@ async fn summary_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
-    let summary = db.build_summary(&actor)?;
+    let mut summary = db.build_summary(&actor)?;
+    // E10a: Hermes cards live in each laptop's own kanban.db (option B). Whatever sits in the
+    // server's copy of the old unified file is not served to anyone.
+    if !server_hermes_enabled() {
+        summary.hermes_cards.clear();
+    }
     Ok(Json(serde_json::to_value(summary).unwrap()))
 }
 
@@ -441,7 +497,7 @@ struct OffloadReq {
 fn default_nas_cold_root() -> PathBuf {
     std::env::var_os("KOHERENT_NAS_COLD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/mnt/zyxel-nas/koherent-cold"))
+        .unwrap_or_else(|| PathBuf::from(storage::DEFAULT_NAS_COLD_DIR))
 }
 
 async fn offload_project_handler(
@@ -731,8 +787,8 @@ async fn list_docs_handler(
     Query(q): Query<DocsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
-    let _actor = authenticate(&state, &db, &headers, None)?;
-    let docs = db.list_documents(q.project_id.as_deref())?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let docs = db.list_documents_for(&actor, q.project_id.as_deref())?;
     Ok(Json(serde_json::json!({ "ok": true, "documents": docs })))
 }
 
@@ -863,8 +919,25 @@ async fn dismiss_notification_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    if id != "all" && !db.notification_addressed_to(&actor, &id)? {
+        return Err(DbError::NotFound(format!("notification '{id}'")).into_api());
+    }
     let ev = db.dismiss_notification(&actor, &id)?;
     state.publish(ev);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn ack_notification_desktop_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    if !db.notification_addressed_to(&actor, &id)? {
+        return Err(DbError::NotFound(format!("notification '{id}'")).into_api());
+    }
+    db.ack_notification_desktop(&id)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -875,6 +948,7 @@ async fn dispatch_hermes_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    require_server_hermes()?;
     let hermes_db = default_hermes_kanban_db();
     let hid = db.dispatch_case_to_hermes1(&actor, &id, &hermes_db, "default")?;
     Ok(Json(serde_json::json!({ "ok": true, "hermes_task_id": hid })))
@@ -886,6 +960,7 @@ async fn hermes_sync_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    require_server_hermes()?;
     let hermes_db = default_hermes_kanban_db();
     let report = db.sync_with_hermes1(&actor, &hermes_db, "default")?;
     Ok(Json(serde_json::json!({ "ok": true, "report": report })))
@@ -904,6 +979,7 @@ async fn hermes_reply_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
+    require_server_hermes()?;
     let hermes_db = default_hermes_kanban_db();
     db.reply_and_unblock_hermes1(&actor, &req.id, &req.reply, &hermes_db)?;
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -920,12 +996,25 @@ async fn sse_stream_handler(
     Query(q): Query<SseQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let db = state.open_db()?;
-    let _actor = authenticate(&state, &db, &headers, q.token.as_deref())?;
+    let viewer = authenticate(&state, &db, &headers, q.token.as_deref())?;
     let rx = state.events_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
-        let ev = msg.ok()?;
-        let data = serde_json::to_string(&ev).ok()?;
-        Some(Ok(SseEvent::default().event(ev.event_kind).data(data)))
+    let st = state.clone();
+    let stream = BroadcastStream::new(rx).filter_map(move |msg| {
+        let st = st.clone();
+        let viewer = viewer.clone();
+        async move {
+            let ev = msg.ok()?;
+            // E10a §1.3: a subscriber only receives events about things they may see.
+            let visible = st
+                .open_db()
+                .map(|db| db.event_visible_to(&viewer, &ev))
+                .unwrap_or(false);
+            if !visible {
+                return None;
+            }
+            let data = serde_json::to_string(&ev).ok()?;
+            Some(Ok(SseEvent::default().event(ev.event_kind).data(data)))
+        }
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -1065,4 +1154,240 @@ async fn caldav_actor_ics_handler(
         }
         Err(e) => ApiError::from(e).into_response(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// E10a: priority queue (E9), calendar, orgs — same JSON as `koherent --json`
+// ---------------------------------------------------------------------------
+
+/// Serialises `value` and adds `"ok": true` at the top level (objects only).
+fn ok_object<T: Serialize>(value: &T) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut v = serde_json::to_value(value).map_err(|e| ApiError::from(anyhow::Error::new(e)))?;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+    }
+    Ok(Json(v))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QueueQuery {
+    lane: Option<String>,
+    state: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn queue_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<QueueQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let lane = match q.lane.as_deref().filter(|s| !s.is_empty()) {
+        Some(l) => Some(Lane::from_str(l).map_err(|e| ApiError::bad_request(e.to_string()))?),
+        None => None,
+    };
+    let state_filter = match q.state.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => StateFilter::from_str(s).map_err(|e| ApiError::bad_request(e.to_string()))?,
+        None => QueueFilter::default().state,
+    };
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let rep = db.queue(
+        &actor,
+        &QueueFilter {
+            lane,
+            state: state_filter,
+            limit: q.limit,
+        },
+    )?;
+    ok_object(&rep)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NextReq {
+    session: Option<String>,
+    lane: Option<Lane>,
+}
+
+async fn next_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<NextReq>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let session = req
+        .session
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "hermes-worker".to_string());
+    let job = db.claim_next_agent_job_in_lane(&actor, &session, req.lane)?;
+    Ok(Json(serde_json::json!({ "ok": true, "job": job })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RankReq {
+    position: usize,
+}
+
+async fn rank_case_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RankReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if req.position == 0 {
+        return Err(ApiError::bad_request("position must be >= 1"));
+    }
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let out = db.rank_case(&actor, &id, req.position)?;
+    ok_object(&out)
+}
+
+async fn rank_project_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RankReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if req.position == 0 {
+        return Err(ApiError::bad_request("position must be >= 1"));
+    }
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let out = db.rank_project(&actor, &id, req.position)?;
+    ok_object(&out)
+}
+
+#[derive(Debug, Deserialize)]
+struct DependReq {
+    on: Option<String>,
+    on_person: Option<String>,
+}
+
+async fn depend_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DependReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let (kind, target, added) = match (req.on, req.on_person) {
+        (Some(dep), None) => {
+            let added = db.add_case_dependency(&actor, &id, &dep)?;
+            ("case", dep, added)
+        }
+        (None, Some(who)) => {
+            if who.trim().is_empty() {
+                return Err(ApiError::bad_request("on_person must not be empty"));
+            }
+            let added = db.add_person_dependency(&actor, &id, &who)?;
+            ("person", who, added)
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "use exactly one of `on` (case id) or `on_person` (person slug)",
+            ));
+        }
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true, "case_id": id, "kind": kind, "target": target, "added": added
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UndependReq {
+    on: Option<String>,
+    person: Option<bool>,
+}
+
+async fn undepend_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<UndependReq>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let target = match (req.on, req.person.unwrap_or(false)) {
+        (Some(dep), false) => UndependTarget::Case(dep),
+        (None, true) => UndependTarget::Person,
+        (None, false) => UndependTarget::All,
+        (Some(_), true) => {
+            return Err(ApiError::bad_request(
+                "`on` and `person` cannot be combined",
+            ));
+        }
+    };
+    db.remove_dependency(&actor, &id, &target)?;
+    Ok(Json(serde_json::json!({ "ok": true, "case_id": id })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ScheduleReq {
+    not_before: String,
+}
+
+async fn schedule_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ScheduleReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if crate::queue::parse_ymd(&req.not_before).is_none() {
+        return Err(ApiError::bad_request(format!(
+            "invalid date '{}' (expected YYYY-MM-DD)",
+            req.not_before
+        )));
+    }
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let changed = db.schedule_case(&actor, &id, &req.not_before)?;
+    Ok(Json(serde_json::json!({
+        "ok": true, "case_id": id, "not_before": req.not_before, "changed": changed
+    })))
+}
+
+async fn unschedule_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    db.unschedule_case(&actor, &id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "case_id": id })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GcalQuery {
+    days: Option<i64>,
+}
+
+async fn gcal_events_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<GcalQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    // Same window as `koherent gcal list --days N`.
+    let days = q.days.unwrap_or(14);
+    let now = chrono::Local::now().fixed_offset();
+    let from = now - chrono::Duration::hours(2);
+    let to = now + chrono::Duration::days(days.max(1));
+    let events = db.list_calendar_events_between(&actor.id, from, to)?;
+    Ok(Json(serde_json::json!({ "ok": true, "events": events })))
+}
+
+async fn list_orgs_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let orgs = db.list_orgs(&actor)?;
+    Ok(Json(serde_json::json!({ "ok": true, "orgs": orgs })))
 }

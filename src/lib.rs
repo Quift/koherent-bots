@@ -13,4 +13,5 @@ pub mod queue;
 pub mod server;
 pub mod storage;
 pub mod vault;
+pub mod visibility;
 pub mod webapp;

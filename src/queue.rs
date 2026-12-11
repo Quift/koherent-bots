@@ -515,12 +515,18 @@ impl Database {
             ) {
                 continue;
             }
-            let blocked_by = deps.get(&r.id).cloned().unwrap_or_default();
+            // `blocked_by` only names cases the viewer may see (the state stays `beroende`).
+            let all_blockers = deps.get(&r.id).cloned().unwrap_or_default();
+            let blocked_by: Vec<String> = all_blockers
+                .iter()
+                .filter(|b| self.case_visible_to(viewer, b))
+                .cloned()
+                .collect();
             let (state, flag_list) = derive_state(
                 now,
                 r.not_before.as_deref(),
                 r.due_at.as_deref(),
-                !blocked_by.is_empty(),
+                !all_blockers.is_empty(),
                 r.waiting_on.as_deref(),
             );
             let mut flags: Vec<String> = flag_list.into_iter().map(str::to_string).collect();
@@ -902,7 +908,9 @@ impl Database {
         on_case_id: &str,
     ) -> Result<bool> {
         let case = self.get_case(actor, case_id)?;
-        let on = self.get_case_unchecked(on_case_id)?;
+        // E10a: the target must be visible to the actor, otherwise a dependency could be used
+        // to probe (and later list in `blocked_by`) another person's private case.
+        let on = self.get_case(actor, on_case_id)?;
         if case_id == on_case_id {
             bail!(DbError::Conflict(format!(
                 "case '{case_id}' cannot depend on itself"

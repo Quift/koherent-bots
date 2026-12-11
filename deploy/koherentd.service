@@ -1,22 +1,28 @@
 [Unit]
-Description=Koherent Life OS Daemon (work.koherent.se)
+Description=Koherent Life OS daemon (koherentd, LAN only)
+Documentation=file:///usr/share/doc/koherent/e10-server-backend.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=pierre-emil
-Environment=HERMES_KANBAN_DB=/var/lib/koherent/koherent.db
-Environment=HERMES_KANBAN_BUSY_TIMEOUT_MS=120000
-EnvironmentFile=-/etc/koherent/koherent.env
+User=@KOHERENT_USER@
+# Bind address, DB path and NAS paths come from the env file (no secrets in it).
+EnvironmentFile=/etc/koherent/koherent.env
 ExecStart=/usr/local/bin/koherent serve
 Restart=always
 RestartSec=3
+UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
-# Leading "-" = ignore if missing: without it systemd refuses to start (226/NAMESPACE)
-# whenever the NAS share is not mounted yet.
-ReadWritePaths=/var/lib/koherent /home/pierre-emil -/mnt/zyxel-nas
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+# The daemon only ever writes its own database directory. The NAS is deliberately NOT listed:
+# the server must come back after a power cut even when the NAS is down (E10a §E10a.4).
+ReadWritePaths=/var/lib/koherent
 
 [Install]
 WantedBy=multi-user.target

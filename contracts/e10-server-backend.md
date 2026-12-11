@@ -1,0 +1,242 @@
+# Etapp E10 — Vardagsrumsservern som enda skrivbara primär för Koherent
+
+**Cases:** `2026-12-11-koherent-bots-e10a-server-primar`, `…-e10b-klientlage-laptops`, `…-e10c-hermes-bryggan-over-rest`
+**Repository:** `/home/pierre-emil/src/koherent` (grenar `wt/e10a-server-primary`, `wt/e10b-client-mode`, `wt/e10c-…`)
+**ADR:** `contracts/e6-desktop-deploy.md` §2c (2026-12-11, commit `3ce9f79`). Det här dokumentet är kontraktet som E10a, E10b och E10c bygger mot. E10b och E10c ändrar inte API:et i §E10a.4 utan att uppdatera det här dokumentet först.
+
+---
+
+## 0. Beslut som gäller hela E10 (fråga inte om dem igen)
+
+| # | Beslut | Källa |
+|---|---|---|
+| D1 | Vardagsrumsdatorn (`vardagsrum`, 192.168.1.247, användare `pierre`) blir enda skrivbara primär för Koherent-tabellerna och matar båda laptoparna. | ADR §2c |
+| D2 | **Alternativ B:** Hermes kanban stannar på varje laptop i en egen `kanban.db`. Bryggan pratar REST med servern. Skälet: Solveig ska inte se Pierre-Emils kundärenden i sin kanban. Separationen hör hemma i `koherent.db` (`owner_id`, `private/shared`, orgs). | ADR §2c |
+| D3 | Bara LAN `192.168.1.0/24`, bearer-token. Ingen publik domän, ingen Caddy, ingen TLS i E10. `deploy/Caddyfile` ligger kvar oanvänd. | ADR §2c |
+| D4 | Syncthing behålls för Obsidian-valvet. Media ligger på NAS:en (NAS326, 192.168.1.106), automonterad på servern som `/mnt/nas/Documents` och `/mnt/nas/admin`. | ADR §2c |
+| D5 | P52:ans `~/.local/share/koherent/koherent.db` förblir primär tills E10b och E10c är godkända. **Cutover är en mänsklig gate** (Pierre-Emil kör `deploy/CUTOVER.md`). | ADR §2c |
+| D6 | `koherent gcal sync` körs på exakt en värd per Google-konto. Under skuggläget kör den bara på P52:an. Ingen Google-credential kopieras till servern före cutover. | e6 §2b |
+| D7 | Servern startas aldrig om på distans: LUKS kräver lösenfras vid konsolen. | host-anteckning |
+
+Röda linjer på servern (rörs aldrig av E10): `/usr/local/bin/tv` (+ `tv.orig`, `tv.v2`), `tv-keyboard-watch.service`, `hermes-gateway.service`, `~/.hermes/`, `~/.local/bin/halsologg` + `halsologg.timer`, `/etc/sudoers.d/zz-pierre-nopasswd`, polkit-regeln.
+
+---
+
+## 1. Gemensamma regler för REST-ytan
+
+### 1.1 Autentisering
+
+- `Authorization: Bearer koh_<48 hex>` på alla `/api/v1/*` utom `GET /api/v1/health`. Servern slår upp BLAKE3-hashen i `api_tokens`; en token hör till exakt en actor (`actors.id`). **Actorn kommer alltid från token.** Klienter kan inte låtsas vara någon annan; `--actor` i klientläge måste vara samma som tokenens actor (E10b).
+- Token per människa: `pierre-emil`, `solveig`. Agentaktörer får egen token bara när de behöver nå servern direkt (`hermes`, `claude-code`); bryggan (E10c) använder människans token, inte en agents (se §E10c.3).
+- Tokens skapas med `koherent token create --for <actor> --label <etikett>` på servern (mot serverns databas). Råtoken skrivs en gång till stdout och lagras sedan bara som BLAKE3-hash i databasen. De hamnar aldrig i git, i enhetsfiler eller i loggar.
+- Klientsidan förvarar token i `~/.config/koherent/token` (läge `0600`, katalog `0700`) eller i `KOHERENT_TOKEN`. SSE-strömmen tar även `?token=` (webbläsarens `EventSource` kan inte sätta headers); den vägen används inte av CLI:n eftersom URL:er hamnar i loggar.
+- `koherent serve --allow-local-dev <actor>` (utvecklingsfallback utan token) **vägras** om `--bind` inte är loopback. Annars skulle hela LAN:et vara den actorn.
+- Bakom ufw: `8787/tcp ALLOW IN from 192.168.1.0/24`. Inget annat öppnas.
+
+### 1.2 JSON-form
+
+Svaret är samma JSON som `koherent --json` skriver för motsvarande kommando, med `"ok": true` tillagt:
+
+- CLI-utdata är ett **objekt** (`summary`, `queue`, `rank`, `next`, `depend`, `schedule` …): fälten ligger på toppnivå bredvid `ok`. `summary` är undantaget som skickas utan `ok` (som idag).
+- CLI-utdata är en **lista eller en enskild entitet**: den läggs under ett fast nyckelnamn (`cases`, `case`, `tasks`, `task`, `notifications`, `notification`, `events`, `orgs`, `documents`, `document`) som de befintliga endpoints gör.
+- Fel: `{"ok": false, "error": "<text>"}` med HTTP-status `401` (ogiltig/saknad token), `400` (ogiltig indata), `403` (finns men syns inte för den här personen, eller åtgärd förbjuden för den här actorn), `404`, `409`, `500`.
+
+Klienten i E10b packar upp svaret med tabellen i §E10b.2 så att `--json` blir byte-för-byte lika med lokal körning (utom `ok`-fältet, som tas bort, och tidsstämplar).
+
+### 1.3 Synlighet per person
+
+All läsning och skrivning går genom `Database::can_view_in_org(viewer, owner_id, visibility, assignee_id, org_id)` (samma funktion som CLI:n). Regler:
+
+1. `visibility = private`: syns bara för `owner_id`, `assignee_id` och `system`.
+2. Människor ser bara ärenden i orgs där de är medlem (`orgs.members_json`).
+3. Ett dolt ärende **räknas inte** någonstans: inte i `queue.items`, inte i `queue.counts`, inte i `summary.open_cases_count`/`queue`/`human_gates`, inte i `cases`, inte i SSE-händelser, inte i `documents`.
+4. Direkt åtkomst till ett dolt ärende (`GET /cases/{id}`, `POST /cases/{id}/…`) ger `403`. (Befintligt beteende; id:n är läsbara slugs, så förekomsten är ingen hemlighet inom hushållet.)
+5. Notiser syns bara för mottagaren (`recipient_id` = personen, `both` eller `all`). Att kvittera (`dismiss`, `ack-desktop`) en annans notis ger `404`.
+
+SSE (`/api/v1/events/stream`) filtreras per prenumerant med `Database::event_visible_to`: `case`-/`task`-/`document`-händelser följer ärendets synlighet, `notification`-händelser går bara till mottagaren, `vault`-händelser går till alla, allt annat (t.ex. `actor`, `auth`) bara till den som orsakade händelsen. En händelse som inte syns skickas inte alls.
+
+### 1.4 Skrivningar publicerar händelser
+
+Varje REST-skrivning som idag anropar `state.publish(ev)` gör det fortfarande. De nya skrivande endpoints (`rank`, `depend`, `undepend`, `schedule`, `unschedule`, `next`) publicerar händelsen som `db.rs`/`queue.rs` redan registrerar (`case.ranked`, `case.dependency_added`, …), så att `koherent watch` (E10b) kan uppdatera bar-filerna.
+
+---
+
+# E10a — Servern som primär (skuggläge) · denna etapp
+
+## E10a.1 Mål
+
+Servern kan bli primär utan att något flyttas ännu. `koherentd` kör som systemtjänst på `vardagsrum` mot en **märkt kopia** av P52:ans databas, API:et har de luckor E10b behöver, installationen är idempotent, backupen till NAS:en körs med BLAKE3, och `deploy/CUTOVER.md` beskriver flyttdagen och återvägen. P52:an förblir primär.
+
+## E10a.2 API-luckor som stängs
+
+Redan fanns: `health`, `summary`, `projects`, `cases` (lista/skapa/visa), `cases/{id}/tasks`, `now`, `claim`, `gate`, `resolve-gate`, `close`, `tasks/{id}/toggle`, `documents`, `ooda/scan`, `notify`, `notifications` (+ `dismiss`), `events/stream`, `auth/me`, CalDAV.
+
+Nytt i E10a:
+
+| CLI | REST | Svar (`--json`-form) |
+|---|---|---|
+| `queue [--lane L] [--state S] [--limit N]` | `GET /api/v1/queue?lane=arbete\|liv&state=redo\|schemalagt\|beroende\|alla&limit=N` (state default `redo`) | `QueueReport`: `{ok, today, counts{arbete,liv,total}, items[…]}` |
+| `next [--session S] [--lane L]` | `POST /api/v1/next` `{session?, lane?}` (session default `hermes-worker`) | `{ok, job}` där `job` är `null` när kön är tom. Claim sker atomiskt i servern, bara `redo`. |
+| `rank case <id> <pos>` | `POST /api/v1/rank/case/{id}` `{position}` | `RankOutcome`: `{ok, entity, id, lane, project_id, from, to, changed, renumbered[]}` |
+| `rank project <id> <pos>` | `POST /api/v1/rank/project/{id}` `{position}` | som ovan. Bara människor (`403` för agent-token). |
+| `depend <id> --on X` / `--on-person P` | `POST /api/v1/cases/{id}/depend` `{on}` eller `{on_person}` | `{ok, case_id, kind, target, added}` |
+| `undepend <id> [--on X \| --person]` | `POST /api/v1/cases/{id}/undepend` `{on?, person?}` | `{ok, case_id}` |
+| `schedule <id> --not-before D` | `POST /api/v1/cases/{id}/schedule` `{not_before}` | `{ok, case_id, not_before, changed}` |
+| `unschedule <id>` | `POST /api/v1/cases/{id}/unschedule` | `{ok, case_id}` |
+| `gcal list --days N` | `GET /api/v1/gcal/events?days=N` | `{ok, events[…]}` (samma `CalendarEvent` som CLI) |
+| `notifications ack-desktop <id>` | `POST /api/v1/notifications/{id}/ack-desktop` | `{ok}` |
+| `org list` | `GET /api/v1/orgs` | `{ok, orgs[…]}` (bara orgs där personen är medlem) |
+
+Täcker E10b:s vardagskommandon: `summary` ✓, `queue` ✓, `next` ✓, `now` ✓ (`POST /cases/{id}/now`), `case show` ✓ (`GET /cases/{id}`), `case create` ✓ (`POST /cases`), `case close` ✓, `task toggle` ✓, `gate`/`resolve-gate` ✓, `notify` ✓, `notifications` ✓ (+ `dismiss`, `ack-desktop`), `gcal list` ✓, `rank`/`depend`/`schedule` ✓. Kalenderfilen `calendar-<actor>.ics` hämtas från `GET /caldav/{actor}/calendar.ics` (samma funktion som skriver filen lokalt, `build_icalendar_feed`).
+
+Ändringar i befintliga endpoints:
+
+- `GET /documents` filtreras med ärendets/projektets synlighet (tidigare returnerades alla).
+- `POST /notifications/{id}/dismiss` och `ack-desktop` kräver att notisen är adresserad till anroparen.
+- `POST /hermes/sync|reply` och `POST /cases/{id}/hermes` svarar `501` på servern (`"hermes bridge runs on the laptop (E10c)"`) om inte `KOHERENT_SERVER_HERMES=1` är satt. Annars skulle en LAN-token skriva i serverns egen `~/.hermes/kanban.db`. E10c ersätter dem.
+- `KOHERENT_NAS_COLD_DIR` och `KOHERENT_NAS_BACKUP_DIR` har standardvärden under `/mnt/nas/admin/koherent/` (tidigare `/mnt/zyxel-nas/…` som aldrig fanns).
+
+## E10a.3 Datamodell
+
+Ingen ändring i E10a. Servern kör samma `Database::init` (additivt, idempotent). Kopian som körs i skuggläge innehåller fortfarande Hermes-tabellerna (se §E10c.2); de används inte av servern.
+
+## E10a.4 Installation på servern (`deploy/install-livingroom-server.sh`)
+
+| Sak | Värde |
+|---|---|
+| Användare | `KOHERENT_USER` = `$SUDO_USER` (annars den som kör), alltså `pierre` på servern. Ingenting hårdkodat till `pierre-emil`. |
+| Binär | `/usr/local/bin/koherent` (kopieras bara om innehållet skiljer) |
+| Data | `/var/lib/koherent/` (`0750`, ägare `pierre`), databas `/var/lib/koherent/koherent.db` |
+| Konfiguration | `/etc/koherent/koherent.env` (`0640 root:<användare>`), skrivs **bara om den saknas**. Innehåller `KOHERENT_BIND=0.0.0.0:8787`, `KOHERENT_DB`, `KOHERENT_NAS_*`. Inga hemligheter. |
+| Enheter | `koherentd.service` (alltid på), `koherent-nas-backup.{service,timer}` (stündligen). `koherent-ooda.{service,timer}` installeras men **aktiveras inte** (se E10a.8). |
+| Brandvägg | `ufw allow from 192.168.1.0/24 to any port 8787 proto tcp comment 'koherentd LAN'`; läggs bara till om regeln saknas. Inga andra regler ändras. |
+| NAS | Backup och kallt media under `/mnt/nas/admin/koherent/{backups,cold}` (den verkliga CIFS-monteringen). `koherentd` rör aldrig NAS:en; bara backuptjänsten gör det. |
+| Läge | `--dry-run` (standard) skriver ut vad som skulle ändras och ändrar inget. `--apply` utför det. Båda är idempotenta: en körning till skriver `0 changes`. |
+| Caddy | Installeras eller konfigureras inte. |
+
+`koherentd.service` är härdad (`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp`, `ReadWritePaths=/var/lib/koherent`). NAS-sökvägar står inte i `koherentd`-enheten: servern ska starta efter ett strömavbrott även när NAS:en är nere. Backuptjänsten har `RequiresMountsFor=/mnt/nas/admin` och `ReadWritePaths=/var/lib/koherent -/mnt/nas/admin`.
+
+## E10a.5 Backup
+
+`koherent storage backup` (timer varje timme):
+
+1. `VACUUM INTO` till en lokal mellanfil i `/var/lib/koherent/backup-staging/` (SQLite-lås över CIFS är opålitliga, så databasen skrivs aldrig direkt mot NAS:en).
+2. BLAKE3 av filen, atomisk kopia till NAS:en med verifiering efter kopieringen: `…/backups/db/koherent-<stamp>.db`, plus `koherent-<stamp>.db.blake3` (nytt: en kontrollsumma per ögonblicksbild) och `koherent-latest.db` + `koherent-latest.db.blake3`.
+3. Gallring: de senaste `--keep` ögonblicksbilderna sparas (standard 168 = en vecka stündligen); äldre `koherent-*.db` och deras `.blake3` tas bort. `koherent-latest.db*` rörs aldrig.
+4. `--watch`-kataloger saknas på servern (valvet ligger kvar på laptoparna via Syncthing) och hoppas över.
+
+Verifiering: `sha`-raden i `.blake3` ska stämma med `b3sum`/`koherent`-hashen, och `sqlite3 <fil> "PRAGMA integrity_check"` ger `ok`.
+
+## E10a.6 Skuggläge
+
+- En färsk `sqlite3 …koherent.db ".backup '<kopia>'"` av P52:ans databas läggs på servern som `/var/lib/koherent/koherent.db` och en fil `/var/lib/koherent/KOPIA-INTE-PRIMAR.txt` anger tid, källa och att databasen är en kopia (P52:an är primär). Kopian får inte ändras av någon klient som tror att den är skarp: inga laptops pekar på servern i skuggläget.
+- `koherentd` körs som systemtjänst mot kopian. Tokens skapas på servern mot kopian (`pierre-emil`, `solveig`); de gäller bara kopian och försvinner när kopian byts ut. Vid cutover skapas nya tokens (CUTOVER.md steg 7).
+- `gcal sync` körs **inte** på servern; inga Google-credentials kopieras dit.
+- Verifiering från P52:an över LAN: `health`, `summary`, `queue?state=alla` (antal = `koherent --db <kopia> --json queue --state alla` lokalt), Solveig-token ser inte Pierre-Emils privata ärenden, NAS-backup med BLAKE3 landar, hälsologgen fortsätter, `tv status` oförändrad.
+
+## E10a.7 Klart när (E10a)
+
+- [ ] Detta dokument finns och täcker E10a–c.
+- [ ] `cargo build --release`, `cargo test --offline`, `cargo clippy --all-targets -- -D warnings` gröna; tester för varje ny endpoint inklusive synlighet (privat ärende från en annan människa syns inte och räknas inte), SSE-filtrering, `--allow-local-dev`-vägran, backupgallring och BLAKE3-filer.
+- [ ] `koherentd` kör som systemtjänst på `vardagsrum` mot kopian; `GET /api/v1/queue?state=alla` från P52:an har lika många poster som lokal `queue --state alla` mot samma kopia.
+- [ ] `sudo ufw status` visar `8787/tcp ALLOW IN 192.168.1.0/24` och inget annat nytt; en andra installerarkörning ger `0 changes`.
+- [ ] NAS-backup med `.blake3` finns och klarar `PRAGMA integrity_check`.
+- [ ] `deploy/CUTOVER.md` med cutover, rollback och dropbear-instruktion.
+- [ ] Hälsologgen på servern får fortsatt rader och `tv status` är som före (D3/D3, power-saver, turbo av).
+- [ ] P52:ans levande databas, `~/.local/bin/koherent` och `koherent-gcal-sync.timer` orörda.
+
+## E10a.8 Kända begränsningar som människan ska känna till
+
+- **OODA-skanningen (`ooda scan`, `storage sweep`) lämnas avstängd på servern.** Den läser dokument och projektmappar i valvet, som inte finns på servern förrän E11. Ingen timer kör den på P52:an heller idag, så ingenting försämras, men dokumentfärskheten är blind tills E11 (eller tills skanningen får köras mot valvet via klienten).
+- `POST /documents` och `/ooda/scan` finns kvar men arbetar mot serverns filsystem; användbara först efter E11.
+- LUKS: efter strömavbrott väntar servern på lösenfras vid konsolen tills dropbear-upplåsning är gjord (instruktion i `CUTOVER.md`, görs med Pierre-Emil på plats).
+- En enda skrivare: SQLite över NAS eller Syncthing är förbjudet. Databasen ligger lokalt på servern; bara backupkopior går till NAS:en.
+
+---
+
+# E10b — Klientläge på laptops (byggs i `wt/e10b-client-mode`)
+
+## E10b.1 Mål
+
+Laptoparna blir klienter mot servern för Koherent-tabellerna. **Utan `KOHERENT_URL` beter sig allt exakt som idag** (lokal SQLite, alla befintliga tester oförändrade).
+
+## E10b.2 Klientläge i CLI
+
+Aktiveras av `KOHERENT_URL` (t.ex. `http://192.168.1.247:8787`) + token (`KOHERENT_TOKEN` eller `KOHERENT_TOKEN_FILE`, standard `~/.config/koherent/token`, måste vara `0600`, annars vägrar CLI:n). I klientläge ignoreras `--db`.
+
+| Kommando | REST | Uppackning av svaret → `--json` |
+|---|---|---|
+| `summary` | `GET /summary` | hela svaret |
+| `queue` | `GET /queue?…` | svaret utan `ok` |
+| `next` | `POST /next` | `{job}` |
+| `now <id>` | `POST /cases/{id}/now` | `.case` |
+| `cases` | `GET /cases?…` | `.cases` |
+| `show <id>` | `GET /cases/{id}` | `{case, tasks}` |
+| `add` | `POST /cases` | `.case` |
+| `close <id>` | `POST /cases/{id}/close` | `.case` |
+| `claim <id>` | `POST /cases/{id}/claim` | `.case` |
+| `gate`, `resolve-gate` | `POST /cases/{id}/gate`, `/resolve-gate` | `.case` |
+| `task add`, `task toggle` | `POST /cases/{id}/tasks`, `POST /tasks/{id}/toggle` | `.task` |
+| `notify` | `POST /notify` | `.notification` |
+| `notifications list` / `dismiss` / `ack-desktop` | `GET /notifications`, `POST /notifications/{id}/dismiss`, `…/ack-desktop` | `.notifications` / `{ok}` |
+| `gcal list` | `GET /gcal/events` | `.events` |
+| `rank`, `depend`, `undepend`, `schedule`, `unschedule` | se E10a.2 | svaret utan `ok` |
+| `org list` | `GET /orgs` | `.orgs` |
+| `doc list` | `GET /documents` | `.documents` |
+
+Allt annat (`import-vault`, `migrate-vault`, `gcal sync`, `storage *`, `ooda scan`, `hermes *`, `token create`, `mcp`, `doc register|verify|depend`, `org init-client|set-status`) ger i klientläge ett tydligt fel (`koherent: '<kommando>' stöds inte i klientläge (KOHERENT_URL är satt)`, exit-kod 2) och **skriver aldrig lokalt**. Nätverksfel ger exit-kod 3 med servern i meddelandet; ingen tyst återgång till lokal databas.
+
+Paritetskrav: för varje vardagskommando ger lokal körning mot en kopia och fjärrkörning mot `koherent serve` på samma kopia identisk JSON (utom tidsstämplar och genererade id:n).
+
+## E10b.3 `koherent watch`
+
+User-tjänst per laptop (`deploy/koherent-watch.service`, `ExecStart=%h/.local/bin/koherent watch`). Prenumererar på `GET /api/v1/events/stream` med token i headern, reconnect med exponentiell backoff (1 s → 30 s) och full omsynk efter varje (åter)anslutning. Vid varje händelse (debounce 200 ms) och vid start:
+
+1. `GET /summary` → `~/.local/share/koherent/bar-<actor>.json` (samma pretty-JSON som `write_bar_snapshots` skriver),
+2. `GET /caldav/<actor>/calendar.ics` → `calendar-<actor>.ics`,
+
+båda atomiskt (tempfil + rename). Baren och Intemporel ser ingen skillnad. En ny `bar-<actor>.json` ska finnas inom 2 s efter en ändring via API:et. Tjänsten installeras **inte** på P52:an före cutover (den skulle skriva över bar-filerna som den levande databasen skriver).
+
+## E10b.4 `koherent-app`
+
+Oförändrad: appen anropar `koherent --json …`; i klientläge går det över REST. Inga ändringar i `desktop-app/`.
+
+## E10b.5 Klart när
+
+Se E10b-kortet: paritetstest per kommando, watch-test (ändring → ny bar-fil < 2 s, reconnect efter serveromstart), alla befintliga tester gröna utan `KOHERENT_URL`, build/test/clippy gröna.
+
+---
+
+# E10c — Hermes-bryggan över REST (byggs i `wt/e10c-…`)
+
+## E10c.1 Mål
+
+Varje laptop har sin egen Hermes kanban (`kanban.db`). Servern äger ärenden, kö, kalender och notiser. Bryggan synkar ärenden ↔ kort över REST och bär personens synlighet till den laptopens kanban.
+
+## E10c.2 Datamodell: delningen av Hermes-tabellerna
+
+Idag ligger Hermes kanban-tabeller **i samma fil** som Koherent (`HERMES_KANBAN_DB=…/koherent.db`; ADR e8):
+
+| Tabell | Ägare efter E10 |
+|---|---|
+| `actors`, `api_tokens`, `orgs`, `pillars`, `goals`, `contracts`, `projects`, `cases`, `case_checklists`, `case_deps`, `documents`, `document_deps`, `events`, `notifications`, `calendar_events`, `gcal_push_map`, `auth_states`, `web_sessions` | **Servern** (`koherent.db`, enda skrivare) |
+| `tasks`, `task_links`, `task_comments`, `task_events`, `task_runs`, `task_attachments`, `kanban_notify_subs` (Hermes kernel) | **Respektive laptop** (`~/.hermes/kanban.db`, Hermes egen fil; `HERMES_KANBAN_DB` pekar dit, inte på `koherent.db`) |
+
+Regler:
+
+1. Servern slutar skapa/läsa Hermes-tabellerna (E10c tar bort dem ur `Database::init` för serverläge; befintliga rader i kopian rörs inte).
+2. Kort refererar till serverns ärende via `tasks.case_id` (text, ingen FK) och `idempotency_key = koherent:<case_id>` (som idag).
+3. Vid cutover flyttas Pierre-Emils befintliga kort (rader i `tasks*` ur P52:ans `koherent.db`) till hans `kanban.db` (`CUTOVER.md` steg 3b: `.backup` + kopiera Hermes-tabellerna med `ATTACH`). Solveigs laptop startar med tom kanban.
+4. Servern känner inte till kort. Allt serverns behov (gate, klar, claim) uttrycks som ärendeoperationer i §E10a.2.
+
+## E10c.3 Bryggan
+
+- Körs på laptopen (`koherent hermes sync`, klientläge) med **personens token**, inte en agents. Synligheten blir därmed personens egen: ett privat ärende från den andra personen eller ett ärende i en org personen inte är medlem i når aldrig den laptopens kanban.
+- Server → kanban: ärenden synliga för personen och tilldelade en agentprofil (`assignee_id` ∈ Hermes-profilerna) i läge `redo` blir kort (`idempotency_key = koherent:<case_id>`), via `GET /queue`, `POST /next` och `GET /cases/{id}`.
+- Kanban → server: kort i `blocked` med strukturerad fråga → `POST /cases/{id}/gate`; `done` med resultat → `POST /cases/{id}/close`; `review` öppnar **ingen** gate (reviewer-profilen äger det).
+- `koherent hermes reply` går via `POST /cases/{id}/resolve-gate` och skriver kortets kommentar lokalt.
+- Serverns `/hermes/*`-endpoints (501 från E10a) tas bort när bryggan är klar.
+
+## E10c.4 Klart när
+
+Se E10c-kortet. Minst: två laptoppar mot samma server ger varsin kanban med bara sin persons ärenden; ett gate från en laptop syns i den andras `summary` bara om ärendet är delat.
