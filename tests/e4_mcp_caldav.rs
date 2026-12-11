@@ -98,9 +98,7 @@ fn mcp_jsonrpc_claims_hermes_job_and_opens_human_gate() {
         }),
     )
     .unwrap();
-    let second_text = second_resp["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
+    let second_text = second_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(second_text.contains("\"job\": null"));
 
     // 4. Hermes opens a human gate via MCP -> ball moves to pierre-emil (`blocked_on_human`).

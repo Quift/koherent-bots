@@ -214,7 +214,12 @@ async fn zitadel_oidc_pkce_flow_authenticates_and_sets_session_cookie() {
     // Extract state & code_challenge from redirect URL query string.
     let query_str = loc.split_once('?').unwrap().1;
     let params: Vec<(String, String)> = serde_urlencoded::from_str(query_str).unwrap();
-    let oauth_state = params.iter().find(|(k, _)| k == "state").unwrap().1.clone();
+    let oauth_state = params
+        .iter()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .clone();
     let challenge = params
         .iter()
         .find(|(k, _)| k == "code_challenge")

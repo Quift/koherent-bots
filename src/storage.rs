@@ -89,12 +89,7 @@ pub fn stream_blake3_and_size(path: &Path) -> Result<(String, u64)> {
     Ok((hasher.finalize().to_hex().to_string(), total))
 }
 
-fn atomic_copy_and_verify(
-    src: &Path,
-    dst: &Path,
-    expected_blake3: &str,
-    expected_size: u64,
-) -> Result<()> {
+fn atomic_copy_and_verify(src: &Path, dst: &Path, expected_blake3: &str, expected_size: u64) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed creating NAS directory {}", parent.display()))?;
@@ -197,7 +192,11 @@ impl Database {
             .ok_or_else(|| anyhow::Error::new(DbError::NotFound(format!("project '{project_id}'"))))
     }
 
-    pub fn set_project_products_dir(&self, project_id: &str, products_dir: &Path) -> Result<()> {
+    pub fn set_project_products_dir(
+        &self,
+        project_id: &str,
+        products_dir: &Path,
+    ) -> Result<()> {
         self.conn.execute(
             "UPDATE projects SET products_dir = ?1, updated_at = ?2 WHERE id = ?3",
             params![products_dir.display().to_string(), now_iso(), project_id],
@@ -319,7 +318,11 @@ impl Database {
 
     /// Re-hydrates all offloaded heavy media files for `project_id` from the NAS back onto local storage,
     /// verifying every `BLAKE3` hash on arrival before removing `.koherent-cold.json`.
-    pub fn hydrate_project_media(&self, actor: &Actor, project_id: &str) -> Result<HydrateReport> {
+    pub fn hydrate_project_media(
+        &self,
+        actor: &Actor,
+        project_id: &str,
+    ) -> Result<HydrateReport> {
         let project = self.get_project(actor, project_id)?;
         let Some(ref dir_str) = project.products_dir else {
             bail!(DbError::Conflict(format!(
@@ -342,8 +345,8 @@ impl Database {
         }
 
         let raw = fs::read_to_string(&manifest_path)?;
-        let manifest: ColdManifest =
-            serde_json::from_str(&raw).context("invalid .koherent-cold.json manifest")?;
+        let manifest: ColdManifest = serde_json::from_str(&raw)
+            .context("invalid .koherent-cold.json manifest")?;
 
         let mut files_restored = 0usize;
         let mut bytes_restored = 0u64;

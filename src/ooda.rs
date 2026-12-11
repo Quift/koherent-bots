@@ -1,7 +1,5 @@
 use crate::db::{Database, DbError, now_iso};
-use crate::models::{
-    Actor, Document, EventRecord, FreshnessState, OodaFinding, OodaScanReport, Task,
-};
+use crate::models::{Actor, Document, EventRecord, FreshnessState, OodaFinding, OodaScanReport, Task};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -77,17 +75,17 @@ impl Database {
         let case_id = self.existing_id("cases", input.case_id.as_deref())?;
         let ts = now_iso();
 
-        let (state, hash, size, verified, modified) = match hash_file(Path::new(&input.file_path))?
-        {
-            Some((h, sz, mtime)) => (
-                FreshnessState::Fresh,
-                Some(h),
-                Some(sz),
-                Some(ts),
-                Some(mtime),
-            ),
-            None => (FreshnessState::Missing, None, None, None, None),
-        };
+        let (state, hash, size, verified, modified) =
+            match hash_file(Path::new(&input.file_path))? {
+                Some((h, sz, mtime)) => (
+                    FreshnessState::Fresh,
+                    Some(h),
+                    Some(sz),
+                    Some(ts),
+                    Some(mtime),
+                ),
+                None => (FreshnessState::Missing, None, None, None, None),
+            };
 
         self.conn.execute(
             "INSERT INTO documents (
@@ -507,10 +505,7 @@ impl Database {
         let ts = now_iso();
         let org_id = self.resolve_doc_org_id(doc);
         let hermes_persona = if doc.default_assignee_id == "hermes" {
-            if doc.doc_kind == "spec"
-                || doc.file_path.ends_with(".rs")
-                || doc.file_path.ends_with(".qml")
-            {
+            if doc.doc_kind == "spec" || doc.file_path.ends_with(".rs") || doc.file_path.ends_with(".qml") {
                 "builder"
             } else {
                 "writer"
@@ -532,11 +527,7 @@ impl Database {
         let is_git_doc = Path::new(&doc.file_path)
             .ancestors()
             .any(|a| a.join(".git").exists());
-        let gate_line = if is_git_doc {
-            "Gate: required"
-        } else {
-            "Gate: none"
-        };
+        let gate_line = if is_git_doc { "Gate: required" } else { "Gate: none" };
         let card_body = format!(
             "Reviews: critic\n{gate_line}\nOODA Document ID: `{}`\nFile Path: `{}`\nReason: {}\n\nAfter updating the file on disk, run `koherent --actor hermes doc verify {}`.",
             doc.id, doc.file_path, reason, doc.id
@@ -577,11 +568,7 @@ impl Database {
             return Ok(tid);
         }
 
-        let task_id = format!(
-            "ooda_{}_{}",
-            doc.id,
-            Utc::now().timestamp_millis() % 1_000_000
-        );
+        let task_id = format!("ooda_{}_{}", doc.id, Utc::now().timestamp_millis() % 1_000_000);
         let task = Task {
             id: task_id.clone(),
             case_id: doc.case_id.clone(),
