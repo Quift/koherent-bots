@@ -226,7 +226,7 @@ Regler:
 
 1. Servern slutar skapa/läsa Hermes-tabellerna (E10c tar bort dem ur `Database::init` för serverläge; befintliga rader i kopian rörs inte).
 2. Kort refererar till serverns ärende via `tasks.case_id` (text, ingen FK) och `idempotency_key = koherent:<case_id>` (som idag).
-3. Vid cutover flyttas Pierre-Emils befintliga kort (rader i `tasks*` ur P52:ans `koherent.db`) till hans `kanban.db` (`CUTOVER.md` steg 3b: `.backup` + kopiera Hermes-tabellerna med `ATTACH`). Solveigs laptop startar med tom kanban.
+3. Vid cutover flyttas Pierre-Emils befintliga kort (rader i `tasks*` ur P52:ans `koherent.db`) till hans `kanban.db` (`CUTOVER.md` steg 3b: `.backup` + `scripts/e10-split-kanban.py`, som kopierar Hermes-tabellerna med ursprunglig DDL och verifierar radantal). Solveigs laptop startar med tom kanban.
 4. Servern känner inte till kort. Allt serverns behov (gate, klar, claim) uttrycks som ärendeoperationer i §E10a.2.
 
 ## E10c.3 Bryggan
