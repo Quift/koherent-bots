@@ -206,6 +206,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/cases/{id}/close", post(close_case_handler))
         // E10a: priority queue (E9) over REST
         .route("/api/v1/queue", get(queue_handler))
+        .route("/api/v1/search", get(records_search_handler))
+        .route("/api/v1/books", get(list_books_handler))
+        .route("/api/v1/books/{q}", get(book_detail_handler))
+        .route("/api/v1/books/{q}/chapter/{chapter}", get(chapter_handler))
+        .route("/api/v1/records", get(list_records_handler))
+        .route("/api/v1/records/{kind}/{id}", get(get_record_handler))
+        .route(
+            "/api/v1/records/{kind}/{id}/history",
+            get(record_history_handler),
+        )
         .route("/api/v1/next", post(next_handler))
         .route("/api/v1/rank/case/{id}", post(rank_case_handler))
         .route("/api/v1/rank/project/{id}", post(rank_project_handler))
@@ -513,6 +523,138 @@ async fn list_projects_handler(
     Ok(Json(
         serde_json::json!({ "ok": true, "projects": projects }),
     ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SearchParams {
+    q: Option<String>,
+    kinds: Option<String>,
+    limit: Option<usize>,
+    raw: Option<bool>,
+}
+
+/// 400 for input errors (empty query, unknown kind, FTS5 syntax), everything else via From.
+fn search_err(err: anyhow::Error) -> ApiError {
+    let msg = err.to_string();
+    if msg.contains("empty search query")
+        || msg.contains("unknown kind")
+        || msg.contains("search failed")
+        || msg.contains("full-text search needs")
+    {
+        return ApiError::bad_request(msg);
+    }
+    ApiError::from(err)
+}
+
+// E11: read vault records without files (contracts/e11-vault-to-db.md §5.2).
+
+async fn records_search_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(p): Query<SearchParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let query = p.q.unwrap_or_default();
+    let kinds: Vec<String> = p
+        .kinds
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .collect();
+    let limit = p.limit.unwrap_or(10).clamp(1, 100);
+    let hits = db
+        .search_records(&actor, &query, &kinds, limit, p.raw.unwrap_or(false))
+        .map_err(search_err)?;
+    Ok(Json(serde_json::json!({ "ok": true, "hits": hits })))
+}
+
+async fn list_books_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let books = db.list_books(&actor)?;
+    Ok(Json(serde_json::json!({ "ok": true, "books": books })))
+}
+
+async fn book_detail_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(q): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let d = db.get_book(&actor, &q)?;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "book": d.book, "chapters": d.chapters }),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VersionParam {
+    version: Option<i64>,
+}
+
+async fn chapter_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((q, chapter)): AxumPath<(String, String)>,
+    Query(p): Query<VersionParam>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let rec = db.get_chapter(&actor, &q, &chapter, p.version)?;
+    Ok(Json(serde_json::json!({ "ok": true, "record": rec })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RecordsListParams {
+    kind: Option<String>,
+    owner: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_records_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(p): Query<RecordsListParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let Some(kind) = p.kind else {
+        return Err(ApiError::bad_request("missing kind (briefing|journal)"));
+    };
+    let limit = p.limit.unwrap_or(20).clamp(1, 200);
+    let records = db
+        .list_records(&actor, &kind, p.owner.as_deref(), limit)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "records": records })))
+}
+
+async fn get_record_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((kind, id)): AxumPath<(String, String)>,
+    Query(p): Query<VersionParam>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let rec = db.get_record(&actor, &kind, &id, p.version)?;
+    Ok(Json(serde_json::json!({ "ok": true, "record": rec })))
+}
+
+async fn record_history_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((kind, id)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let history = db.record_history(&actor, &kind, &id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "history": history })))
 }
 
 #[derive(Debug, Default, Deserialize)]

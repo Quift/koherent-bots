@@ -13,7 +13,7 @@ use koherent::ooda::NewDocument;
 use koherent::queue::{Lane, QueueFilter, QueueReport, StateFilter, UndependTarget};
 use koherent::server::{AppState, build_router};
 use koherent::storage::DEFAULT_HEAVY_THRESHOLD_BYTES;
-use koherent::vault::import_vault;
+use koherent::vault::import_vault_with;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -166,6 +166,56 @@ enum Commands {
     ImportVault {
         #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
         vault_dir: PathBuf,
+        /// Force the pre-E11 behaviour even after `import-records planning` has run
+        /// (overwrites database planning texts with the vault files)
+        #[arg(long)]
+        legacy_overwrite: bool,
+    },
+
+    /// E11: import vault documents (books, briefings, journal, planning texts) as database records
+    ImportRecords {
+        #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        vault_dir: PathBuf,
+        /// Only these categories (comma-separated: books,briefings,journal,planning)
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Do everything, then roll the transaction back (report exactly what a run would do)
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// E11: full-text search (FTS5) over books, briefings, journal and planning texts
+    Search {
+        query: String,
+        /// Restrict to kinds (repeatable): book, briefing, journal, planning, case, pillar, goal, project, contract
+        #[arg(long)]
+        kind: Vec<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Treat the query as raw FTS5 syntax instead of quoted words
+        #[arg(long)]
+        raw: bool,
+    },
+
+    /// E11: the library (books and chapters as records)
+    Book {
+        #[command(subcommand)]
+        action: BookCommands,
+    },
+
+    /// E11: read a record's text and version history without files
+    Record {
+        #[command(subcommand)]
+        action: RecordCommands,
+    },
+
+    /// E11: the vault purge proposal (file -> record id or "skill duplicate"); never touches the vault
+    PurgeRecords {
+        #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        vault_dir: PathBuf,
+        /// Write the markdown report here (stdout without --out)
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 
     /// Atomically claim the next ready agent case (queue order) or OODA task (used by Hermes cron/workers)
@@ -313,6 +363,43 @@ enum RankCommands {
     Project { id: String, position: usize },
     /// Rank a case inside its project (or its lane when it has no project)
     Case { id: String, position: usize },
+}
+
+#[derive(Debug, Subcommand)]
+enum BookCommands {
+    /// List the books (author, title, chapters, bytes)
+    List,
+    /// Show a book's chapter index, or one chapter's full text
+    Show {
+        /// Book id, or a word matching exactly one book (id/title/author)
+        book: String,
+        /// Chapter stem (chapter-03), number, or full id
+        chapter: Option<String>,
+        #[arg(long)]
+        version: Option<i64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RecordCommands {
+    /// List briefings or journal entries (newest first)
+    List {
+        /// briefing | journal
+        kind: String,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show a record's text (a past version with --version; 0 = diverged vault snapshot)
+    Show {
+        kind: String,
+        id: String,
+        #[arg(long)]
+        version: Option<i64>,
+    },
+    /// Version history: current first, then superseded, then diverged vault snapshots
+    History { kind: String, id: String },
 }
 
 fn print_queue_text(rep: &QueueReport) {
@@ -1185,8 +1272,11 @@ async fn main() -> Result<()> {
                 }
             }
         },
-        Commands::ImportVault { vault_dir } => {
-            let stats = import_vault(&db, &vault_dir)?;
+        Commands::ImportVault {
+            vault_dir,
+            legacy_overwrite,
+        } => {
+            let stats = import_vault_with(&db, &vault_dir, legacy_overwrite)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             } else {
@@ -1206,6 +1296,201 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::ImportRecords {
+            vault_dir,
+            only,
+            dry_run,
+        } => {
+            let stats = koherent::records_import::import_records(
+                &db,
+                &vault_dir,
+                &koherent::records_import::ImportOptions { only, dry_run },
+            )?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                let cat = |name: &str, c: &koherent::records_import::CatStats| {
+                    println!(
+                        "  {name}: {} filer — {} nya, {} uppdaterade, {} oförändrade, {} divergenta, {} hoppade",
+                        c.files, c.created, c.updated, c.unchanged, c.diverged, c.skipped
+                    );
+                };
+                println!(
+                    "Import-records ({}): {} böcker{}",
+                    vault_dir.display(),
+                    stats.books,
+                    if stats.dry_run { " (dry-run)" } else { "" }
+                );
+                cat("kapitel", &stats.chapters);
+                cat("briefar", &stats.briefings);
+                cat("journal", &stats.journal);
+                let mut kinds: Vec<_> = stats.planning.keys().collect();
+                kinds.sort();
+                for k in kinds {
+                    let c = &stats.planning[k];
+                    let created = stats.planning_entities_created.get(k).copied().unwrap_or(0);
+                    println!(
+                        "  planning/{k}: {} filer — {} nya, {} uppdaterade, {} oförändrade, {} divergenta, {} hoppade ({} entiteter skapade)",
+                        c.files, c.created, c.updated, c.unchanged, c.diverged, c.skipped, created
+                    );
+                }
+                for w in &stats.warnings {
+                    eprintln!("  warning: {w}");
+                }
+            }
+        }
+        Commands::Search {
+            query,
+            kind,
+            limit,
+            raw,
+        } => {
+            let hits = db.search_records(&actor, &query, &kind, limit, raw)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else {
+                for h in &hits {
+                    let ctx = if h.context.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", h.context)
+                    };
+                    println!(
+                        "[{}] {}{} — {}\n    {}",
+                        h.kind, h.id, ctx, h.title, h.snippet
+                    );
+                }
+            }
+        }
+        Commands::Book { action } => match action {
+            BookCommands::List => {
+                let books = db.list_books(&actor)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&books)?);
+                } else {
+                    for b in &books {
+                        println!(
+                            "{:40} {} — {} ({} kapitel, {} bytes)",
+                            b.id, b.author, b.title, b.chapter_count, b.bytes
+                        );
+                    }
+                }
+            }
+            BookCommands::Show {
+                book,
+                chapter,
+                version,
+            } => match chapter {
+                None => {
+                    let d = db.get_book(&actor, &book)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&d)?);
+                    } else {
+                        println!(
+                            "{} — {} ({}): {} kapitel, {} bytes",
+                            d.book.author,
+                            d.book.title,
+                            d.book.id,
+                            d.book.chapter_count,
+                            d.book.bytes
+                        );
+                        for c in &d.chapters {
+                            println!("  {:3} {:40} {}", c.ord, c.stem, c.title);
+                        }
+                    }
+                }
+                Some(ch) => {
+                    let v = db.get_chapter(&actor, &book, &ch, version)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&v)?);
+                    } else {
+                        println!(
+                            "### {} — {} (v{}/{})",
+                            v.id, v.title, v.version, v.current_version
+                        );
+                        println!("{}", v.text);
+                    }
+                }
+            },
+        },
+        Commands::Record { action } => match action {
+            RecordCommands::List { kind, owner, limit } => {
+                let list = db.list_records(&actor, &kind, owner.as_deref(), limit)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    for r in &list {
+                        println!(
+                            "[{}] {} — {} ({}, {} bytes, {})",
+                            r.kind,
+                            r.id,
+                            r.title,
+                            r.entry_date.clone().unwrap_or_default(),
+                            r.bytes,
+                            r.visibility
+                        );
+                    }
+                }
+            }
+            RecordCommands::Show { kind, id, version } => {
+                let v = db.get_record(&actor, &kind, &id, version)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    println!(
+                        "### {} {} — {} (v{}/{}, {})",
+                        v.kind, v.id, v.title, v.version, v.current_version, v.updated_at
+                    );
+                    println!("{}", v.text);
+                }
+            }
+            RecordCommands::History { kind, id } => {
+                let hist = db.record_history(&actor, &kind, &id)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&hist)?);
+                } else {
+                    for h in &hist {
+                        println!(
+                            "  v{:>3} {:14} {:10} {:8} {} ({} bytes)",
+                            h.version, h.state, h.actor_id, h.source, h.created_at, h.bytes
+                        );
+                    }
+                }
+            }
+        },
+        Commands::PurgeRecords { vault_dir, out } => {
+            let list = koherent::records_import::purge_list(&db, &vault_dir)?;
+            if cli.json {
+                let s = serde_json::to_string_pretty(&list)?;
+                match &out {
+                    Some(p) => {
+                        std::fs::write(p, format!("{s}\n"))?;
+                        println!("{}", p.display());
+                    }
+                    None => println!("{s}"),
+                }
+            } else {
+                let md = koherent::records_import::purge_list_markdown(&list);
+                match &out {
+                    Some(p) => {
+                        std::fs::write(p, &md)?;
+                        println!(
+                            "{}: {} md-filer — {} record, {} skill-dubbletter, {} review, {} keep, {} move-out. Kvar efter godkännande: {}",
+                            p.display(),
+                            list.total_md,
+                            list.record,
+                            list.skill_duplicate,
+                            list.review,
+                            list.keep,
+                            list.move_out,
+                            list.remaining_after
+                        );
+                    }
+                    None => println!("{md}"),
+                }
+            }
+        }
+
         Commands::Queue { lane, state, limit } => {
             let rep = db.queue(&actor, &QueueFilter { lane, state, limit })?;
             if cli.json {
@@ -2082,6 +2367,196 @@ fn run_client(
         Commands::ImportVault { .. } => {
             return Err(ClientError::unsupported("import-vault").into());
         }
+        Commands::ImportRecords { .. } => {
+            return Err(ClientError::unsupported("import-records").into());
+        }
+        Commands::PurgeRecords { .. } => {
+            return Err(ClientError::unsupported("purge-records").into());
+        }
+        Commands::Search {
+            query,
+            kind,
+            limit,
+            raw,
+        } => {
+            let kinds = if kind.is_empty() {
+                None
+            } else {
+                Some(kind.join(","))
+            };
+            let url = format!(
+                "/api/v1/search{}",
+                qs(&[
+                    ("q", Some(query.clone())),
+                    ("kinds", kinds),
+                    ("limit", Some(limit.to_string())),
+                    ("raw", (raw).then(|| "1".to_string())),
+                ])
+            );
+            let v = cfg.get(&url)?;
+            let hits: Vec<koherent::records::SearchHit> = field(&v, "hits")?;
+            if as_json {
+                pretty(&hits)?;
+            } else {
+                for h in &hits {
+                    let ctx = if h.context.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", h.context)
+                    };
+                    println!(
+                        "[{}] {}{} — {}\n    {}",
+                        h.kind, h.id, ctx, h.title, h.snippet
+                    );
+                }
+            }
+        }
+        Commands::Book { action } => match action {
+            BookCommands::List => {
+                let v = cfg.get("/api/v1/books")?;
+                let books: Vec<koherent::records::BookSummary> = field(&v, "books")?;
+                if as_json {
+                    pretty(&books)?;
+                } else {
+                    for b in &books {
+                        println!(
+                            "{:40} {} — {} ({} kapitel, {} bytes)",
+                            b.id, b.author, b.title, b.chapter_count, b.bytes
+                        );
+                    }
+                }
+            }
+            BookCommands::Show {
+                book,
+                chapter,
+                version,
+            } => match &chapter {
+                None => {
+                    let v = cfg.get(&format!("/api/v1/books/{}", seg(&book)))?;
+                    if as_json {
+                        let mut d = v.clone();
+                        if let Some(obj) = d.as_object_mut() {
+                            obj.remove("ok");
+                        }
+                        pretty(&d)?;
+                    } else {
+                        let d: koherent::records::BookDetail = serde_json::from_value(
+                            serde_json::json!({
+                                "id": v.get("book").and_then(|b| b.get("id")).cloned().unwrap_or_default(),
+                                "author": v.get("book").and_then(|b| b.get("author")).cloned().unwrap_or_default(),
+                                "title": v.get("book").and_then(|b| b.get("title")).cloned().unwrap_or_default(),
+                                "year": v.get("book").and_then(|b| b.get("year")).cloned().unwrap_or(serde_json::Value::Null),
+                                "dir_name": v.get("book").and_then(|b| b.get("dir_name")).cloned().unwrap_or_default(),
+                                "chapter_count": v.get("book").and_then(|b| b.get("chapter_count")).cloned().unwrap_or_default(),
+                                "bytes": v.get("book").and_then(|b| b.get("bytes")).cloned().unwrap_or_default(),
+                                "chapters": v.get("chapters").cloned().unwrap_or_default(),
+                            }),
+                        )?;
+                        println!(
+                            "{} — {} ({}): {} kapitel, {} bytes",
+                            d.book.author,
+                            d.book.title,
+                            d.book.id,
+                            d.book.chapter_count,
+                            d.book.bytes
+                        );
+                        for c in &d.chapters {
+                            println!("  {:3} {:40} {}", c.ord, c.stem, c.title);
+                        }
+                    }
+                }
+                Some(ch) => {
+                    let url = format!(
+                        "/api/v1/books/{}/chapter/{}{}",
+                        seg(&book),
+                        seg(ch),
+                        qs(&[("version", version.map(|n| n.to_string()))])
+                    );
+                    let v = cfg.get(&url)?;
+                    let rec: koherent::records::RecordView = field(&v, "record")?;
+                    if as_json {
+                        pretty(&rec)?;
+                    } else {
+                        println!(
+                            "### {} — {} (v{}/{})",
+                            rec.id, rec.title, rec.version, rec.current_version
+                        );
+                        println!("{}", rec.text);
+                    }
+                }
+            },
+        },
+        Commands::Record { action } => match action {
+            RecordCommands::List { kind, owner, limit } => {
+                let url = format!(
+                    "/api/v1/records{}",
+                    qs(&[
+                        ("kind", Some(kind.clone())),
+                        ("owner", owner.clone()),
+                        ("limit", Some(limit.to_string())),
+                    ])
+                );
+                let v = cfg.get(&url)?;
+                let list: Vec<koherent::records::RecordListItem> = field(&v, "records")?;
+                if as_json {
+                    pretty(&list)?;
+                } else {
+                    for r in &list {
+                        println!(
+                            "[{}] {} — {} ({}, {} bytes, {})",
+                            r.kind,
+                            r.id,
+                            r.title,
+                            r.entry_date.clone().unwrap_or_default(),
+                            r.bytes,
+                            r.visibility
+                        );
+                    }
+                }
+            }
+            RecordCommands::Show { kind, id, version } => {
+                let url = format!(
+                    "/api/v1/records/{}/{}{}",
+                    seg(&kind),
+                    seg(&id),
+                    qs(&[("version", version.map(|n| n.to_string()))])
+                );
+                let v = cfg.get(&url)?;
+                let rec: koherent::records::RecordView = field(&v, "record")?;
+                if as_json {
+                    pretty(&rec)?;
+                } else {
+                    println!(
+                        "### {} {} — {} (v{}/{}, {})",
+                        rec.kind,
+                        rec.id,
+                        rec.title,
+                        rec.version,
+                        rec.current_version,
+                        rec.updated_at
+                    );
+                    println!("{}", rec.text);
+                }
+            }
+            RecordCommands::History { kind, id } => {
+                let v = cfg.get(&format!(
+                    "/api/v1/records/{}/{}/history",
+                    seg(&kind),
+                    seg(&id)
+                ))?;
+                let hist: Vec<koherent::records::VersionInfo> = field(&v, "history")?;
+                if as_json {
+                    pretty(&hist)?;
+                } else {
+                    for h in &hist {
+                        println!(
+                            "  v{:>3} {:14} {:10} {:8} {} ({} bytes)",
+                            h.version, h.state, h.actor_id, h.source, h.created_at, h.bytes
+                        );
+                    }
+                }
+            }
+        },
         Commands::MigrateVault { .. } => {
             return Err(ClientError::unsupported("migrate-vault").into());
         }

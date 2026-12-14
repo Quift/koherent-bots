@@ -684,6 +684,9 @@ impl Database {
             ",
         )?;
 
+        // E11: vault documents as records (books, briefings, journal, versioned planning text).
+        self.init_records()?;
+
         self.seed_default_actors()?;
         self.seed_default_orgs()?;
         Ok(())

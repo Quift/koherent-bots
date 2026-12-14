@@ -12,6 +12,8 @@ pub mod oidc;
 pub mod ooda;
 pub mod orgs;
 pub mod queue;
+pub mod records;
+pub mod records_import;
 pub mod server;
 pub mod storage;
 pub mod vault;

@@ -41,6 +41,17 @@ Click **`✓ Tasks`** on the bar (or run `omarchy-shell pierre-emil.koherent tog
 ```bash
 # Non-destructively import Obsidian Life OS Vault into SQLite (also updates bar-*.json & calendar-*.ics)
 koherent import-vault ~/Documents/Pierre-Emil
+koherent import-vault --legacy-overwrite ~/Documents/Pierre-Emil   # force the pre-E11 behaviour once planning texts are db-sourced
+
+# E11: vault documents as records (books/briefings/journal/planning texts), see contracts/e11-vault-to-db.md
+koherent import-records [vault] [--only books,briefings,journal,planning] [--dry-run]
+koherent search "cocktailpartyeffekten" [--kind book] [--limit N] [--raw]
+koherent book list
+koherent book show <bok> [<kapitel>] [--version N]                  # kapitel: stem, nummer eller fullt id
+koherent record list briefing|journal [--owner p] [--limit N]
+koherent record show <kind> <id> [--version N]                      # version 0 = divergent valvögonblicksbild
+koherent record history <kind> <id>
+koherent purge-records [vault] [--out utrensning.md]                # utrensningsförslag; rör aldrig valvet
 
 # View active Now focus, human gates, active agent runs, alerts & OODA doc freshness
 koherent summary

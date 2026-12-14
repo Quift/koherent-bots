@@ -13,6 +13,25 @@ use std::path::{Path, PathBuf};
 /// and top-level `planning/` (Pillars, Goals, Contracts, Projects, Cases, and Task checkboxes) into SQLite.
 /// Automatically skips `status: inactive` organizations during scheduled imports.
 pub fn import_vault(db: &Database, vault_dir: &Path) -> Result<VaultImportStats> {
+    import_vault_with(db, vault_dir, false)
+}
+
+/// `allow_legacy_overwrite`: E11 moved the planning texts into the database (`import-records
+/// planning`). From then on this importer would overwrite newer database text with the vault
+/// files, so it refuses unless the caller explicitly asks for the old behaviour.
+pub fn import_vault_with(
+    db: &Database,
+    vault_dir: &Path,
+    allow_legacy_overwrite: bool,
+) -> Result<VaultImportStats> {
+    if !allow_legacy_overwrite && db.planning_is_db_sourced() {
+        anyhow::bail!(
+            "import-vault: planning texts are sourced from the database since E11 \
+             (`import-records planning` has run); importing the vault files would overwrite \
+             newer text. Use `koherent import-records <vault>` instead, or pass --legacy-overwrite \
+             to force the old behaviour."
+        );
+    }
     let mut stats = VaultImportStats::default();
     let ts = now_iso();
     // E9a: `after:` edges are resolved once every case of every root has been imported.
@@ -58,9 +77,8 @@ pub fn import_vault(db: &Database, vault_dir: &Path) -> Result<VaultImportStats>
                 kind: kind.clone(),
                 status: status.clone(),
                 members,
-                parent_org_id: parent_org.or_else(|| {
-                    (kind == "client").then(|| "koherent".to_string())
-                }),
+                parent_org_id: parent_org
+                    .or_else(|| (kind == "client").then(|| "koherent".to_string())),
                 root_dir: Some(org_dir.display().to_string()),
                 updated_at: ts.clone(),
             };
@@ -221,10 +239,17 @@ fn infer_org_id(
         return Some(slugify(fm_org));
     }
     let lower = stem.to_lowercase();
-    if lower.contains("merlinstruction") || lower.contains("elever") || lower.contains("couple-sain") {
+    if lower.contains("merlinstruction")
+        || lower.contains("elever")
+        || lower.contains("couple-sain")
+    {
         return Some("merlinstruction".to_string());
     }
-    if lower.contains("famille") || lower.contains("enfants") || lower.contains("loup") || lower.contains("etienne") {
+    if lower.contains("famille")
+        || lower.contains("enfants")
+        || lower.contains("loup")
+        || lower.contains("etienne")
+    {
         return Some("famille".to_string());
     }
     if pillar_id.is_some_and(is_personal_pillar_slug) {
@@ -255,13 +280,13 @@ fn sorted_md_files(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn clean_stem(path: &Path) -> Option<String> {
+pub(crate) fn clean_stem(path: &Path) -> Option<String> {
     path.file_stem()
         .and_then(|s| s.to_str())
         .map(|s| s.to_string())
 }
 
-fn parse_frontmatter_and_body(content: &str) -> (HashMap<String, String>, &str) {
+pub(crate) fn parse_frontmatter_and_body(content: &str) -> (HashMap<String, String>, &str) {
     let mut map = HashMap::new();
     let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
     if let Some(rest) = normalized.strip_prefix("---\n")
@@ -400,7 +425,7 @@ fn is_personal_pillar_slug(slug: &str) -> bool {
     false
 }
 
-fn import_pillar_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<()> {
+pub(crate) fn import_pillar_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<()> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading pillar {}", path.display()))?;
     let (fm, body) = parse_frontmatter_and_body(&raw);
@@ -439,9 +464,9 @@ fn import_pillar_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Resul
     db.upsert_pillar(&pillar, body)
 }
 
-fn import_goal_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<()> {
-    let raw =
-        std::fs::read_to_string(path).with_context(|| format!("reading goal {}", path.display()))?;
+pub(crate) fn import_goal_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<()> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading goal {}", path.display()))?;
     let (fm, body) = parse_frontmatter_and_body(&raw);
     let owner_id = resolve_actor_id(db, &fm, stem)?;
     let status = fm
@@ -460,10 +485,7 @@ fn import_goal_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<
                 None
             }
         });
-    let visibility = if pillar_id
-        .as_deref()
-        .is_some_and(is_personal_pillar_slug)
-    {
+    let visibility = if pillar_id.as_deref().is_some_and(is_personal_pillar_slug) {
         Visibility::Private
     } else {
         Visibility::Shared
@@ -489,7 +511,7 @@ fn import_goal_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<
     db.upsert_goal(&goal, body)
 }
 
-fn import_contract_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<()> {
+pub(crate) fn import_contract_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Result<()> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading contract {}", path.display()))?;
     let (fm, body) = parse_frontmatter_and_body(&raw);
@@ -528,7 +550,13 @@ fn import_contract_file(db: &Database, path: &Path, stem: &str, ts: &str) -> Res
 fn extract_products_dir(vault_dir: &Path, body: &str) -> Option<String> {
     if let Some(rel) = extract_wikilink_slug(body, "products/") {
         let dir_rel = rel.strip_suffix("/_index").unwrap_or(&rel);
-        return Some(vault_dir.join("products").join(dir_rel).display().to_string());
+        return Some(
+            vault_dir
+                .join("products")
+                .join(dir_rel)
+                .display()
+                .to_string(),
+        );
     }
     if let Some(idx) = body.find("`products/") {
         let tail = &body[idx + 1..];
@@ -540,7 +568,7 @@ fn extract_products_dir(vault_dir: &Path, body: &str) -> Option<String> {
     None
 }
 
-fn import_project_file(
+pub(crate) fn import_project_file(
     db: &Database,
     vault_dir: &Path,
     path: &Path,
@@ -602,7 +630,7 @@ fn import_project_file(
     db.upsert_project(&project, body)
 }
 
-fn import_case_file(
+pub(crate) fn import_case_file(
     db: &Database,
     path: &Path,
     stem: &str,
@@ -611,8 +639,8 @@ fn import_case_file(
     pending_after: &mut Vec<(String, Vec<String>)>,
     warnings: &mut Vec<String>,
 ) -> Result<usize> {
-    let raw =
-        std::fs::read_to_string(path).with_context(|| format!("reading case {}", path.display()))?;
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading case {}", path.display()))?;
     let (fm, body) = parse_frontmatter_and_body(&raw);
     let owner_id = resolve_actor_id(db, &fm, stem)?;
     let assignee_id = fm
@@ -786,7 +814,8 @@ fn import_case_file(
             continue;
         };
 
-        if rest.is_empty() || rest.starts_with('[') && rest.ends_with(']') && rest.contains("Steg ") {
+        if rest.is_empty() || rest.starts_with('[') && rest.ends_with(']') && rest.contains("Steg ")
+        {
             continue;
         }
 

@@ -179,6 +179,71 @@ pub fn handle_mcp_request(
                             },
                             "required": ["title"]
                         }
+                    },
+                    {
+                        "name": "koherent_search",
+                        "description": "Full-text search (FTS5) over the vault records: books/chapters, briefings, journal entries and planning texts (cases, pillars, goals, projects, contracts). Only records the actor may see are searched, with BM25-ranked snippets.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string", "description": "Plain words (quoted, AND-ed; trailing * makes a prefix) or raw FTS5 syntax with raw=true" },
+                                "kinds": { "type": "array", "items": { "type": "string" }, "description": "Restrict to: book/chapter, briefing, journal, planning, case, pillar, goal, project, contract. Empty = all" },
+                                "limit": { "type": "integer", "default": 10 },
+                                "raw": { "type": "boolean", "default": false, "description": "Treat query as raw FTS5 syntax" }
+                            },
+                            "required": ["query"]
+                        }
+                    },
+                    {
+                        "name": "koherent_book_show",
+                        "description": "Show a library book (chapter index) or one chapter's full text. Reads the database, not the vault files.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "book": { "type": "string", "description": "Book id, or a word matching exactly one book (id/title/author)" },
+                                "chapter": { "type": "string", "description": "Optional: chapter stem (chapter-03), number, or full id" },
+                                "version": { "type": "integer", "description": "Optional past version of the chapter text" }
+                            },
+                            "required": ["book"]
+                        }
+                    },
+                    {
+                        "name": "koherent_record_get",
+                        "description": "Get one vault record's text (current or a past version; versions replace Syncthing's versioning). Kinds: chapter, briefing, journal, case, pillar, goal, project, contract.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string" },
+                                "id": { "type": "string" },
+                                "version": { "type": "integer" }
+                            },
+                            "required": ["kind", "id"]
+                        }
+                    },
+                    {
+                        "name": "koherent_record_list",
+                        "description": "List briefings or journal entries (newest first), visibility-filtered for the actor.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["briefing", "journal"] },
+                                "owner": { "type": "string" },
+                                "limit": { "type": "integer", "default": 20 }
+                            },
+                            "required": ["kind"]
+                        }
+                    },
+                    {
+                        "name": "koherent_record_history",
+                        "description": "Version history of a record: current version first, then superseded versions, then diverged vault snapshots.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string" },
+                                "id": { "type": "string" }
+                            },
+                            "required": ["kind", "id"]
+                        }
                     }
                 ]
             }),
@@ -333,6 +398,86 @@ fn dispatch_tool_call(
                 },
             )?;
             Ok(serde_json::to_value(notif)?)
+        }
+        "koherent_search" => {
+            let query = args
+                .get("query")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing query"))?;
+            let kinds: Vec<String> = args
+                .get("kinds")
+                .and_then(|k| k.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let limit = args
+                .get("limit")
+                .and_then(|l| l.as_u64())
+                .unwrap_or(10)
+                .clamp(1, 100) as usize;
+            let raw = args.get("raw").and_then(|b| b.as_bool()).unwrap_or(false);
+            let hits = db.search_records(actor, query, &kinds, limit, raw)?;
+            Ok(serde_json::json!({ "hits": hits }))
+        }
+        "koherent_book_show" => {
+            let book = args
+                .get("book")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing book"))?;
+            let chapter = args.get("chapter").and_then(|s| s.as_str());
+            let version = args.get("version").and_then(|v| v.as_i64());
+            match chapter {
+                None => {
+                    let d = db.get_book(actor, book)?;
+                    Ok(serde_json::to_value(d)?)
+                }
+                Some(ch) => {
+                    let rec = db.get_chapter(actor, book, ch, version)?;
+                    Ok(serde_json::to_value(rec)?)
+                }
+            }
+        }
+        "koherent_record_get" => {
+            let kind = args
+                .get("kind")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing kind"))?;
+            let id = args
+                .get("id")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing id"))?;
+            let version = args.get("version").and_then(|v| v.as_i64());
+            let rec = db.get_record(actor, kind, id, version)?;
+            Ok(serde_json::to_value(rec)?)
+        }
+        "koherent_record_list" => {
+            let kind = args
+                .get("kind")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing kind"))?;
+            let owner = args.get("owner").and_then(|s| s.as_str());
+            let limit = args
+                .get("limit")
+                .and_then(|l| l.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 200) as usize;
+            let list = db.list_records(actor, kind, owner, limit)?;
+            Ok(serde_json::json!({ "records": list }))
+        }
+        "koherent_record_history" => {
+            let kind = args
+                .get("kind")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing kind"))?;
+            let id = args
+                .get("id")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing id"))?;
+            let history = db.record_history(actor, kind, id)?;
+            Ok(serde_json::json!({ "history": history }))
         }
         other => anyhow::bail!("unknown tool '{other}'"),
     }
