@@ -31,6 +31,29 @@
 
 ---
 
+## 2b. Canonical Zyxel NAS326 Directory Layout (Decision 2026-12-16)
+
+All three hosts (`vardagsrum`, Pierre-Emil's ThinkPad P52, Solveig's ThinkPad P50) mount the Zyxel NAS326 `Documents` share (`/mnt/nas/Documents` on `vardagsrum` and Solveig; `/mnt/nas` on P52) with a 1-to-1 mirror of the Koherent two-bucket architecture (`personal/` + `professional/`):
+
+```text
+/mnt/nas/Documents/
+├── personal/
+│   ├── pierre-emil/           # Private cold files, CV, medical, tax, archives
+│   ├── solveig/               # Solveig's private cold files & records
+│   └── famille/               # Shared family media & records (Photos, Films, Musique, Enfants, Economie, Santé)
+├── professional/
+│   ├── merlinstruction/       # Merlinstruction cold project media (masterclass, formation, gazette) + Brand/Film/Ads/records
+│   ├── koherent/              # Koherent AB / internal brand, templates, corporate records
+│   └── consulting/            # Client projects on cold storage: publix/, digiplant/, sverigedemokraterna/, learner/, ...
+├── library/                   # Timeless media library (calibre-bibliotek/, audiobooks, PDF archives)
+└── _archive/                  # Frozen legacy archives (Arkiv 2024-05-23/, etc.)
+```
+
+- Automated hourly SQLite + BLAKE3 database backups stay separated on `/mnt/nas/admin/koherent/backups/`.
+- Offloaded project media lands directly under `/mnt/nas/Documents/<bucket>/<org>/<project_id>/` (or `/mnt/nas/Documents/professional/consulting/<client>/<project_id>/` for consulting clients), with `.koherent-cold.json` kept locally beside the lightweight `.md`/text files.
+
+---
+
 ## 3. Acceptance Gate ("Klart när")
 
 - `cargo test` proves against real temporary workstation/server/NAS directories:
