@@ -2,7 +2,7 @@
 
 **Case:** `2026-12-16-e12-kontextkarta-per-kort-pelare-mal-projekt-arende-som-karta-for-agenterna`
 **Repository:** `/home/pierre-emil/src/koherent` (gren `wt/e12a-kontextkarta`), arbete i worktree. Ingen push.
-**Status:** utkast, väntar på att Pierre-Emil aktiverar (bara människor aktiverar kontrakt).
+**Status:** aktiverat (förhandsgodkänt av pierre-emil 2026-12-16, granskas i efterhand)
 **Källa:** arkitekturskissen `products/koherent/koherent-bots/e12-kontextkarta-arkitekturskiss.md` (punkt 1–9, etapptabellen i punkt 6, beslutstabellen i punkt 7, bilaga A/B). E12a-raden i punkt 6 är omfattningen. E12b–f ingår inte (§9).
 **Princip (skissen, punkt 1):** *när ett kort delas ut bygger koherent en karta på en skärm — pelare → mål → kontrakt → projekt → ärende → kort, plus var materialet ligger och vad tenanten får se. Det är vad `master.md` gjorde med sin startsekvens, nu med databasen som källa.*
 
