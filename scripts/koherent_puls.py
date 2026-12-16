@@ -85,10 +85,26 @@ def dumps(obj) -> str:
 
 
 def default_db_path() -> Path:
-    env = os.environ.get("KOHERENT_DB") or os.environ.get("HERMES_KANBAN_DB")
+    env = os.environ.get("KOHERENT_RO_DB") or os.environ.get("KOHERENT_DB")
     if env:
         return Path(env)
+    mirror = Path.home() / ".local" / "share" / "koherent" / "koherent-ro-mirror.db"
+    if mirror.is_file():
+        return mirror
+    if os.environ.get("HERMES_KANBAN_DB"):
+        return Path(os.environ["HERMES_KANBAN_DB"])
     return Path.home() / ".local" / "share" / "koherent" / "koherent.db"
+
+
+def default_kanban_db_path(main_db: Path) -> Path | None:
+    env = os.environ.get("HERMES_KANBAN_DB")
+    cand = Path(env) if env else (Path.home() / ".hermes" / "kanban.db")
+    try:
+        if cand.is_file() and cand.resolve() != main_db.resolve():
+            return cand
+    except OSError:
+        return None
+    return None
 
 
 def default_state_path() -> Path:
@@ -279,8 +295,9 @@ def can_view(viewer: str, viewer_kind: str, owner_id, visibility, assignee_id) -
 class World:
     """Everything one round needs, loaded once, read-only."""
 
-    def __init__(self, conn: sqlite3.Connection, now: datetime, viewer: str):
+    def __init__(self, conn: sqlite3.Connection, now: datetime, viewer: str, kanban_conn: sqlite3.Connection | None = None):
         self.conn = conn
+        self.kanban_conn = kanban_conn if kanban_conn is not None else conn
         self.now = now
         self.tz = now.tzinfo
         self.viewer = viewer
@@ -562,7 +579,7 @@ def sig_gates(w: World) -> list[dict]:
 def sig_kanban_fast(w: World) -> list[dict]:
     out = []
     rows = select_rows(
-        w.conn, "tasks",
+        w.kanban_conn, "tasks",
         ("id", "title", "status", "assignee", "tenant", "block_kind", "last_heartbeat_at", "started_at", "created_at"),
         "status IN ('blocked', 'running')",
     )
@@ -751,9 +768,11 @@ def public_item(sig: dict) -> dict:
 # =============================================================================================
 # Modes
 # =============================================================================================
-def run_round(conn, state: dict, now: datetime, viewer: str, baseline: bool = False) -> tuple[dict, dict]:
+def run_round(
+    conn, state: dict, now: datetime, viewer: str, baseline: bool = False, kanban_conn=None
+) -> tuple[dict, dict]:
     """One active round.  Returns (output, new_state).  Pure apart from reading the db/vault."""
-    w = World(conn, now, viewer)
+    w = World(conn, now, viewer, kanban_conn=kanban_conn)
     sigs = collect_signals(w, state["states"])
     sigs.sort(key=signal_order)
     new_state = {
@@ -858,7 +877,7 @@ def woken_since(w: World, since: datetime) -> list[dict]:
 
 def waiting_on_human_tasks(w: World) -> list[dict]:
     rows = select_rows(
-        w.conn, "tasks", ("id", "title", "assignee", "tenant", "block_kind"), "status = 'blocked' ORDER BY id"
+        w.kanban_conn, "tasks", ("id", "title", "assignee", "tenant", "block_kind"), "status = 'blocked' ORDER BY id"
     )
     return [
         {"id": t["id"], "titel": t["title"], "assignee": t["assignee"], "block_kind": t["block_kind"]}
@@ -988,6 +1007,7 @@ def parse_now(raw: str | None) -> datetime:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Koherent puls v2 (zero-token sensor)")
     ap.add_argument("--db", type=Path, default=None, help="koherent.db (opened read-only)")
+    ap.add_argument("--kanban-db", type=Path, default=None, help="optional separate kanban.db (E10c)")
     ap.add_argument("--state", type=Path, default=None, help="puls-state.json (the only file written)")
     ap.add_argument("--now", default=None, help="ISO time with offset (tests and proofs)")
     ap.add_argument("--viewer", default="pierre-emil", help="whose queue the puls watches")
@@ -1007,15 +1027,24 @@ def main(argv=None) -> int:
         print(f"koherent_puls: cannot open {db_path} read-only", file=sys.stderr)
         print(dumps(SILENT))
         return 0
+    if args.kanban_db is not None:
+        kanban_path = args.kanban_db
+    elif table_columns(conn, "tasks"):
+        kanban_path = None
+    else:
+        kanban_path = default_kanban_db_path(db_path)
+    kanban_conn = open_readonly(kanban_path) if kanban_path is not None else None
     try:
         state = load_state(state_path)
         if args.brief:
-            w = World(conn, now, args.viewer)
+            w = World(conn, now, args.viewer, kanban_conn=kanban_conn)
             out = brief_morgon(w, state) if args.brief == "morgon" else brief_kvall(w, state)
             print(dumps(out))
             return 0
-        out, new_state = run_round(conn, state, now, args.viewer, baseline=args.baseline)
+        out, new_state = run_round(conn, state, now, args.viewer, baseline=args.baseline, kanban_conn=kanban_conn)
     finally:
+        if kanban_conn is not None:
+            kanban_conn.close()
         conn.close()
     try:
         save_state(state_path, new_state)

@@ -4,13 +4,13 @@ Valv: `/home/pierre-emil/Documents/Pierre-Emil`
 
 | Klass | Antal | Vad som händer efter godkännande |
 |---|---|---|
-| `record` | 2380 | filens exakta text finns som post — tas bort ur valvet |
+| `record` | 2386 | filens exakta text finns som post — tas bort ur valvet |
 | `skill-duplicate` | 125 | skillen är sanningen — tas bort |
-| `move-out` (förslag) | 739 | `sync/hermes` flyttas till egen Syncthing-mapp |
+| `move-out` (förslag) | 744 | `sync/hermes` flyttas till egen Syncthing-mapp |
 | `review` | 74 | granskas en och en av människan (ligger kvar tills dess) |
-| `keep` | 2602 | utanför kategorierna — ligger kvar |
+| `keep` | 2630 | utanför kategorierna — ligger kvar |
 
-**md-filer totalt: 5920 — kvar i valvet efter godkännande: 2676** (keep + review)
+**md-filer totalt: 5959 — kvar i valvet efter godkännande: 2704** (keep + review)
 
 ## review — granskas en och en
 
@@ -1952,6 +1952,12 @@ Valv: `/home/pierre-emil/Documents/Pierre-Emil`
 | `planning/cases/2026-12-13-publierai-sarbarheter.md` | case 2026-12-13-publierai-sarbarheter (aktuell text) |
 | `planning/cases/2026-12-14-publierai-nattloppet-rott.md` | case 2026-12-14-publierai-nattloppet-rott (aktuell text) |
 | `planning/cases/2026-12-14-publierai-sarbarheter.md` | case 2026-12-14-publierai-sarbarheter (aktuell text) |
+| `planning/cases/2026-12-14-publierai-tyska.md` | case 2026-12-14-publierai-tyska (aktuell text) |
+| `planning/cases/2026-12-15-publierai-nattloppet-rott.md` | case 2026-12-15-publierai-nattloppet-rott (aktuell text) |
+| `planning/cases/2026-12-15-publierai-sarbarheter.md` | case 2026-12-15-publierai-sarbarheter (aktuell text) |
+| `planning/cases/2026-12-16-publierai-nattgranskningen.md` | case 2026-12-16-publierai-nattgranskningen (aktuell text) |
+| `planning/cases/2026-12-16-publierai-nattloppet-rott.md` | case 2026-12-16-publierai-nattloppet-rott (aktuell text) |
+| `planning/cases/2026-12-16-publierai-sarbarheter.md` | case 2026-12-16-publierai-sarbarheter (aktuell text) |
 | `planning/cases/archive/2026-04-04-bokimport-aristoteles-ethique.md` | case 2026-04-04-bokimport-aristoteles-ethique (aktuell text) |
 | `planning/cases/archive/2026-04-04-bokimport-maslow-dominance.md` | case 2026-04-04-bokimport-maslow-dominance (aktuell text) |
 | `planning/cases/archive/2026-04-04-bokimport-maslow-theory.md` | case 2026-04-04-bokimport-maslow-theory (aktuell text) |
@@ -3182,12 +3188,15 @@ Valv: `/home/pierre-emil/Documents/Pierre-Emil`
 | `sync/hermes/skills/life-os/case-lifecycle/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/jobbsok/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/jobbsok/references/annonser-och-formular.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
+| `sync/hermes/skills/life-os/jobbsok/references/ats-formular.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/jobbsok/references/statistik-och-cv-analys.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/kundfakturering/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/kundfakturering/references/kunder.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/library-ingestion/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/life-os-setup/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/notes-vrac/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
+| `sync/hermes/skills/life-os/personligt-stod/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
+| `sync/hermes/skills/life-os/personligt-stod/references/familjekarta.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/pillars/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/process-incoming/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/life-os/project-migration/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
@@ -3283,6 +3292,8 @@ Valv: `/home/pierre-emil/Documents/Pierre-Emil`
 | `sync/hermes/skills/productivity/microsoft-office/references/word.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/productivity/ocr-and-documents/DESCRIPTION.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/productivity/partner-proposal-pdf/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
+| `sync/hermes/skills/productivity/partner-proposal-pdf/references/ask-by-partner-type.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
+| `sync/hermes/skills/productivity/partner-proposal-pdf/references/publierai-narrative.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/productivity/pdf-documents/SKILL.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/productivity/pdf-documents/references/nano-pdf/body.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
 | `sync/hermes/skills/productivity/pdf-documents/references/ocr-and-documents/DESCRIPTION.md` | förslag: egen Syncthing-mapp utanför valvet (D4) |
@@ -4832,6 +4843,34 @@ Valv: `/home/pierre-emil/Documents/Pierre-Emil`
 | `products/pierre-emil/jobbsok/ansokningar/2026-12-11-haypp-global-head-of-retention/annons.md` | utanför de importerade kategorierna |
 | `products/pierre-emil/jobbsok/ansokningar/2026-12-11-markista-growth-marketer-b2b/annons.md` | utanför de importerade kategorierna |
 | `products/pierre-emil/jobbsok/ansokningar/2026-12-11-soros-ai-transformation-forandringsledare/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-14-abf-kommunikationschef/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-14-agile-senior-projektledare-ai-kundservice/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-14-bambuser-growth-manager/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-14-kgk-marketing-automation-specialist/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-14-legora-performance-marketing-specialist/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-14-lidl-digital-content-manager/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-14-pensionsmyndigheten-digital-kommunikator/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-14-sambla-head-of-marketing/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-14-soros-projektledare-ai-transformation/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-15-cdon-delivery-experience-manager/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-15-livsmedelsverket-produktagare/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-15-livsmedelsverket-produktagare/urvalssvar.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-15-max-matthiessen-head-of-product/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-15-olearys-growth-manager/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-15-svenska-maklarhuset-marknadschef/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-15-vaxholm-webb-kommunikation/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-anessa-marketing-manager-b2b/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-astrid-wild-head-of-marketing/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-doktor-se-ai-lead/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-heja-marketing-growth-operator/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-hubexo-ai-automation-specialist/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-hubexo-global-head-digital-marketing/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-omnicom-trkkn-cro-analytics/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-poolia-kommunikator-myndighet/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-stockholms-stad-verksamhetsutvecklare-digitalisering/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-uppsala-studentkar-kommunikator/annons.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-uppsala-studentkar-kommunikator/svar.md` | utanför de importerade kategorierna |
+| `products/pierre-emil/jobbsok/ansokningar/2026-12-16-wise-projektledare-digitalisering/annons.md` | utanför de importerade kategorierna |
 | `products/pierre-emil/jobbsok/ansokningar/tracker.md` | utanför de importerade kategorierna |
 | `products/pierre-emil/jobbsok/cv/ats/CV_Pierre-Emil_Chantereau_AI-automation_EN.md` | utanför de importerade kategorierna |
 | `products/pierre-emil/jobbsok/cv/ats/CV_Pierre-Emil_Chantereau_AI-automation_FR.md` | utanför de importerade kategorierna |
