@@ -208,6 +208,20 @@ pub fn handle_mcp_request(
                         }
                     },
                     {
+                        "name": "koherent_map",
+                        "description": "Context map for a Hermes kanban card: pillar → goal → contract → project → case → card, the done-when, material, neighbours and the tenant fence (fail closed). Returns the same markdown as `koherent map <task>`. Start every card with it.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "task": { "type": "string", "description": "Kanban card id, e.g. $HERMES_KANBAN_TASK" },
+                                "full": { "type": "boolean", "description": "Lift the 45-line budget (never the fence)" },
+                                "tenant": { "type": "string", "description": "Debug override of the card's tenant; leave unset" },
+                                "json": { "type": "boolean", "description": "Return the JSON form instead of markdown" }
+                            },
+                            "required": ["task"]
+                        }
+                    },
+                    {
                         "name": "koherent_record_get",
                         "description": "Get one vault record's text (current or a past version; versions replace Syncthing's versioning). Kinds: chapter, briefing, journal, case, pillar, goal, project, contract.",
                         "inputSchema": {
@@ -256,16 +270,23 @@ pub fn handle_mcp_request(
                 .unwrap_or_else(|| serde_json::json!({}));
 
             match dispatch_tool_call(db, actor, tool_name, &args) {
-                Ok(val) => Some(jsonrpc_ok(
-                    id_val,
-                    serde_json::json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                        }],
-                        "isError": false
-                    }),
-                )),
+                Ok(val) => {
+                    // `koherent_map` answers in markdown; everything else is pretty JSON.
+                    let text = match &val {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+                    };
+                    Some(jsonrpc_ok(
+                        id_val,
+                        serde_json::json!({
+                            "content": [{
+                                "type": "text",
+                                "text": text
+                            }],
+                            "isError": false
+                        }),
+                    ))
+                }
                 Err(err) => Some(jsonrpc_ok(
                     id_val,
                     serde_json::json!({
@@ -478,6 +499,29 @@ fn dispatch_tool_call(
                 .ok_or_else(|| anyhow::anyhow!("missing id"))?;
             let history = db.record_history(actor, kind, id)?;
             Ok(serde_json::json!({ "history": history }))
+        }
+        "koherent_map" => {
+            let task = args
+                .get("task")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing task"))?;
+            let opts = crate::cardmap::MapOpts {
+                task: task.to_string(),
+                full: args.get("full").and_then(|b| b.as_bool()).unwrap_or(false),
+                tenant: args
+                    .get("tenant")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string),
+                kanban_db: None,
+                vault_dir: None,
+            };
+            let out = crate::cardmap::make_map(&opts, &crate::cardmap::LocalSource { db, viewer: actor })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if args.get("json").and_then(|b| b.as_bool()).unwrap_or(false) {
+                Ok(serde_json::json!({ "map": out.json }))
+            } else {
+                Ok(serde_json::Value::String(out.markdown))
+            }
         }
         other => anyhow::bail!("unknown tool '{other}'"),
     }

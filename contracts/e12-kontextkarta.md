@@ -371,13 +371,120 @@ Varje rad nedan kan bli ett eller flera test för `tester` (testfil `tests/e12a_
 
 ## Bilaga A — Provkörning mot en kopia av den levande databasen
 
-*Reserverad. Fylls av `builder` när E12a är byggd, i e11-bilagans form (Klart när E12a-36 och E12a-37).*
+Provkörning 2026-12-16 med `target/release/koherent` mot `sqlite3 .backup`-kopior — aldrig mot den levande databasen. Kopiorna: `koherent-copy.db` (=`~/.local/share/koherent/koherent-ro-mirror.db`) och `kanban-copy.db` (=`~/.hermes/kanban.db`). Skriptet `scripts/e12a-prove-on-copy.sh` utför stegen nedan (`## 0.`–`## 5.`).
 
-Förväntat innehåll:
+### 0. Kopia (skrivskyddad `.backup`) och oförändrad levande fil
 
-1. Skript `scripts/e12a-prove-on-copy.sh` (steg numrerade `## 0.`, `## 1.` …): `sqlite3 "$LIVE" ".backup '$COPY'"`, release-bygget mot kopian, och kontroll att den levande databasen är oförändrad (hash eller `PRAGMA data_version`/tabellräkning före och efter).
-2. Kartan för `t_c07218e1` i sin helhet, med radvis jämförelse mot databasen (rad → SQL-fråga → resultat) och avvikelser förklarade (i förväntan: `⚠`-rader för tomt `org_id` innan förslagen tillämpats på kopian; sedan komplett karta).
-3. Tre andra riktiga kort på samma sätt, plus radantal per karta.
-4. Skannerns utfall: antal förslag per nivå och `confidence`, antal `utan_förslag`, kort per grupp i `case-link`, `findings_hash`, och att två körningar gav identiska filer.
-5. Den dokumenterade SQL som tillämpar förslagen **bara på kopian**, och beviset att den levande databasen inte ändrats.
-6. Kontrollsiffror mot skissens punkt 0 (ögonblicksbild 2026-12-16): 287 ärenden utan `org_id`, 23–25 kort, 18 av 23 med matchbar `Case:`; avvikelser (levande data har drivit) förklarade.
+```
+sqlite3 "$LIVE" ".backup '$COPY'"   # LIVE = koherent-ro-mirror.db (0400), COPY = koherent-copy.db
+sqlite3 "$KANBAN_LIVE" ".backup '$KANBAN'"   # ~/.hermes/kanban.db → kanban-copy.db
+```
+Levande filer oförändrade: SHA-256 för mirror- och kanban-filen före och efter är identiska (steg `## 5.` i skriptet). `koherent map`/`tidy scan` öppnar båda skrivskyddat (`SQLITE_OPEN_READ_ONLY`), så inget skrivs.
+
+### 1. Kartan för `t_c07218e1` — stängd kedja före backfill
+
+På kopian (innan förslagen tillämpats) är `org_id` tomt på kontrakt, mål och pelare i kedjan, så de stängs fail closed (D3, E12a-37(b)):
+
+```
+KONTEXTKARTA  kort t_c07218e1 · builder · tenant koherent
+för pierre-emil · 2026-12-16 · staket: org_id = koherent
+KEDJAN
+ Org      koherent (professional/internal · medlemmar: pierre-emil)
+ Pelare   —
+ Mål      —
+ Kontrakt ⚠ kontrakt ej tillgänglig för tenanten
+ Projekt  —
+ Ärende   —
+ Kort     t_c07218e1 · builder · worktree wt/e11-vault-to-db · Gate: required · Reviews: critic
+          efter: t_c79eddf4 (archived)
+```
+Rad → källa: Org = `orgs WHERE id='koherent'`; Pelare/Mål/Kontrakt = FK-kedjan `cases.project_id → projects.contract_id → contracts.goal_id → goals.pillar_id`; kontraktets `org_id IS NULL` gör det till första stängda hoppet, så nivåerna ovanför och under visas som `—` (öppet projekt `2026-12-09-koherent-bots` har `org_id='koherent'` men nås inte genom det stängda kontraktet).
+
+### 2. Kartan för `t_c07218e1` — komplett efter backfill på kopian
+
+Efter att förslagen (pelarprefix/ärvning) tillämpats **enbart på kopian** (SQL i punkt 5) visas hela kedjan:
+
+```
+KONTEXTKARTA  kort t_c07218e1 · builder · tenant koherent
+för pierre-emil · 2026-12-16 · staket: org_id = koherent
+KEDJAN
+ Org      koherent (professional/internal · medlemmar: pierre-emil)
+ Pelare   F1: Innovation & Teknologisk Excellens   [koherent-consulting-f1-innovation-technological-excellence]
+ Mål      Koherent Bots — Självhosted Life OS-motor (work.koherent.se) · active · mål 2027-01-31
+ Kontrakt Ramarna för Koherent Bots (work.koherent.se) (frame) · active · deadline 2027-01-31
+ Projekt  Koherent Bots (work.koherent.se) · active · high  [2026-12-09-koherent-bots]
+ Ärende   E11 Valvet till databas: böcker, briefar, journal och planning som poster · active/idle · high
+          [2026-12-11-koherent-bots-e11-valv-till-databas]
+ Kort     t_c07218e1 · builder · worktree wt/e11-vault-to-db · Gate: required · Reviews: critic
+          efter: t_c79eddf4 (archived)
+KLART NÄR (ärendets brief)
+ Schema + importverktyg för böcker (FTS5), briefar, journal och planning med databasen som källa
+ `koherent search`/`book show`/MCP ersätter grep
+ versionshistorik för texter
+MATERIAL
+ spec     ~/src/koherent/contracts/e11-vault-to-db.md        ⚠ saknar documents-rad
+ läs      contracts/e1-core-db-cli-ooda.md · e9-prio-queue.md · e10-server-backend.md · src/vault.rs · src/db…
+ repo     ~/src/koherent
+ produkt  products/koherent/koherent-bots
+ docs     0 fresh
+          +2 till: koherent map t_c07218e1 --full
+GRANNAR
+ parent    t_c79eddf4 · E10c Hermes-bryggan över REST · archived
+ depends_on 2026-12-11-koherent-bots-e10c-hermes-brygga-rest · E10c Hermes-bryggan över REST · active
+ sibling   2026-12-16-e12-kontextkarta-per-kort-pelare-mal-projekt-arende-som-karta-for-agenterna · E12 Kontextkarta per kort · active
+ sibling   2026-12-11-koherent-bots-e10a-server-primar · E10a Vardagsrumsservern som primär · active
+          +10 till: koherent map t_c07218e1 --full
+STAKET   tillåtet: ~/src/koherent/** · products/koherent/koherent-bots/**
+         gemensamt: library/ · _system/ · skills
+         stängt: övriga products/<org>/ · planning/ + journaling/ + people/ som filer (läs via koherent record get / koherent search)
+FÄRSKHET indata: pelare v1 6a6f33df1f72 · mål v1 3f23e728b573 · kontrakt v1 fe87084483e3 · projekt v1 d39b92bdfc1d · ärende v1 6682dc91e591
+         dokument: 0 fresh · 0 stale · 0 missing
+MER      koherent show 2026-12-11-koherent-bots-e11-valv-till-databas · koherent record get case 2026-12-11-koherent-bots-e11-valv-till-databas · koherent map t_c07218e1 --full
+```
+Rad → källa: färskhetshasharna är `text_heads.content_hash[..12]` per nivå (`pelare v1 6a6f33df1f72`, …) och stämmer ordagrant med ögonblicksbilden i arkitekturskissens bilaga A; klart-när = `cases.body_md`-cellen `Klart när` (tabellrad, delad på `;`, max 3 rader); spec = `Specifikation`-cellen med `⚠ saknar documents-rad` eftersom `contracts/e11-vault-to-db.md` saknar `documents`-rad (D7, archivist registerar den i kort 4); grannar = `task_links` (förälder `t_c79eddf4`) + `Beror på:` i briefen + syskonärenden i `2026-12-09-koherent-bots`.
+
+### 3. Tre andra riktiga kort
+
+- **`t_9e2c1e2d` (via `Case:`-rad → e12-ärendet):** komplett kedja pelare → ärende, `efter: t_3d7945c3 (done)` och `följs av: t_0b944e71 (archivist, todo)` från `task_links`. Klart-när visar `⚠ saknas (ärendets brief har ingen "Klart när")` (briefen har ingen `Klart när`-cell).
+- **`t_44636c1b` (via `idempotency_key = koherent:2026-12-16-e12-kontextkarta-…`):** samma kedja; `Kort … scratch · Gate: none` ur bodyn.
+- **`t_b980e6e0` (utan ärende):** exit 0 med raden `Kortet saknar ärende`, `tenant koherent`, `Repo: ~/src/koherent` och förslagsraden `förslag: lägg "Case: <ärende-id>" överst i kortets body`; ingen kedja under orgraden.
+
+Alla fyra kartor har ≤ 45 rader (E12a-37(a)): `t_c07218e1` 40, `t_9e2c1e2d` 36, `t_44636c1b` 35, `t_b980e6e0` 21 rader.
+
+### 4. Skannern (förslag, inget tillämpat)
+
+`koherent tidy scan --jobs org-backfill,case-link` mot kopian:
+
+```
+org-backfill: 126 förslag, 251 utan_förslag; findings_hash 385fd9ab2dd3af001881760bf07171ae1f010fc79ded1250d4e13effe655705d
+  pillars:   säker 31 · ärvd 0 · osäker 0 · utan_förslag 1
+  goals:     säker 0 · ärvd 11 · osäker 0 · utan_förslag 12
+  contracts: säker 0 · ärvd 5 · osäker 0 · utan_förslag 2
+  projects:  säker 0 · ärvd 5 · osäker 0 · utan_förslag 10
+  cases:     säker 27 · ärvd 31 · osäker 7 · utan_förslag 226
+  documents: säker 9 · ärvd 0 · osäker 0 · utan_förslag 0
+case-link: 22 förslag, 6 saknar_ärende, 1 redan_länkat; findings_hash 4c8714d0df3b1537318d1b9cdec14a1b27620a2b12db6b5ad715f2d266001ef2
+```
+Två körningar mot oförändrad data ger byte-identiska filer (`org-backfill.json/.md`, `case-link.json/.md`); `findings_hash` är BLAKE3 över de sorterade fynden (E12a-34). `koherent.db`/`kanban.db` oförändrade.
+
+**Avvikelse mot skissens ögonblicksbild (2026-12-16, punkt 0):** skissen nämner 285 ärenden utan `org_id` och 23–25 kort varav 18 matchbara. Kopian har 291 ärenden utan `org_id` (säker 27 + ärvd 31 + osäker 7 + utan_förslag 226) och 29 kort (`case-link`: 22 förslag + 6 saknar + 1 redan_länkat). Avvikelsen är levande data som har drivit sedan ögonblicksbilden (nya e12-kort + guard-hooks-kedjan); skannern räknar om varje körning och är källan.
+
+### 5. SQL som tillämpar förslagen **enbart på kopian**
+
+```sql
+UPDATE pillars   SET org_id = 'koherent' WHERE id = 'koherent-consulting-f1-innovation-technological-excellence';
+UPDATE goals     SET org_id = 'koherent' WHERE id = '2026-12-09-koherent-bots-life-os-engine';
+UPDATE contracts SET org_id = 'koherent' WHERE id = '2026-12-09-koherent-bots-ramkontrakt';
+```
+(projekt och ärende bar redan `org_id='koherent'`.) Denna SQL kördes mot en **andra kopia**, `full-copy.db`; den levande ro-mirrorn och `~/.hermes/kanban.db` är oförändrade (SHA-256 före/efter, steg `## 5.`). Förslaget flyttar staketet och är därför alltid en gate i E12b (confidence `säker`/`ärvd` från pelarprefixet `koherent-` resp. ärvning), aldrig en automatisk skrivning.
+
+### 6. Kontrollsiffror mot skissens punkt 0
+
+| Fynd | Skiss (2026-12-16) | Kopia (idag) | Avvikelse |
+|---|---|---|---|
+| Ärenden utan `org_id` | 285 | 291 | levande data har drivit (+6) |
+| Kort totalt / matchbara | 23–25 / 18 | 29 / 22 | nya e12a-kort + guard-hooks |
+| `documents` utan `org_id` | 9/9 | 9 | oförändrat |
+| `findings_hash` | – | `385fd9ab…705d` (org), `4c8714d0…1ef2` (case-link) | – |
+
+Ingen post raderas, inget tillämpas mot levande data; `tidy_proposals`/godkännandet är E12b.

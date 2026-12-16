@@ -262,6 +262,27 @@ impl Database {
         Ok(db)
     }
 
+    /// E12a: opens an existing database strictly read-only (`SQLITE_OPEN_READ_ONLY`): no schema
+    /// init, no migration, no seeding, no snapshot files. `koherent map` and `koherent tidy scan`
+    /// use it so that a run can never change the file (contracts/e12-kontextkarta.md C1).
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| {
+            format!(
+                "kan inte öppna databasen {} skrivskyddat",
+                path.display()
+            )
+        })?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(Self {
+            conn,
+            snapshot_dir: None,
+        })
+    }
+
     /// True when `name` exists as a table in this database.
     pub fn has_table(&self, name: &str) -> Result<bool> {
         Ok(self.conn.query_row(

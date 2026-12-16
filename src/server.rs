@@ -187,6 +187,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(list_cases_handler).post(create_case_handler),
         )
         .route("/api/v1/cases/{id}", get(get_case_handler))
+        // E12a: the card map's server half (contracts/e12-kontextkarta.md §4.2).
+        .route("/api/v1/cases/{id}/context", get(case_context_handler))
+        .route("/api/v1/context", get(anchor_context_handler))
         .route(
             "/api/v1/cases/{id}/tasks",
             get(list_case_tasks_handler).post(create_case_task_handler),
@@ -749,6 +752,70 @@ async fn get_case_handler(
         "case": case,
         "tasks": tasks,
     })))
+}
+
+/// E12a query for the context routes: `tenant` is required; `full=1|true` lifts the neighbour cap.
+#[derive(Debug, Deserialize)]
+struct ContextParams {
+    tenant: Option<String>,
+    full: Option<String>,
+    project: Option<String>,
+}
+
+fn context_response(
+    db: &Database,
+    actor: &Actor,
+    anchor: crate::context::Anchor<'_>,
+    p: &ContextParams,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::context::{CtxError, build_context};
+    let full = p
+        .full
+        .as_deref()
+        .is_some_and(|f| matches!(f, "1" | "true" | "yes"));
+    let tenant = p.tenant.as_deref().unwrap_or("");
+    match build_context(db, actor, anchor, tenant, full) {
+        Ok(ctx) => Ok(Json(serde_json::json!({ "ok": true, "context": ctx }))),
+        Err(CtxError::BadRequest(m)) => Err(ApiError::bad_request(m)),
+        // Generic bodies on purpose: no title, no id, and the same 404 for "missing" and "not in
+        // this tenant" (E12a-12).
+        Err(CtxError::Forbidden) => Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            message: "åtkomst nekad".into(),
+        }),
+        Err(CtxError::NotFound) => Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: "ärendet finns inte i tenanten".into(),
+        }),
+        Err(CtxError::Internal(e)) => Err(ApiError::from(e)),
+    }
+}
+
+async fn case_context_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(p): Query<ContextParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    context_response(&db, &actor, crate::context::Anchor::Case(&id), &p)
+}
+
+/// `GET /api/v1/context?tenant=<org>[&project=<id>]`: the chain through a project (card line
+/// `Projekt:`) or just the org row (card without a case).
+async fn anchor_context_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(p): Query<ContextParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let anchor = match p.project.as_deref() {
+        Some(id) if !id.is_empty() => crate::context::Anchor::Project(id),
+        _ => crate::context::Anchor::OrgOnly,
+    };
+    context_response(&db, &actor, anchor, &p)
 }
 
 async fn list_case_tasks_handler(
