@@ -37,5 +37,7 @@
   "panel.docsStale": "%1 docs obsolètes",
   "panel.keysHint": "1-4 vues · n nouveau · / filtrer · j/k bouger · f focus · a hermes · d fini",
   "notify.gateTitle": "Koherent — Décision requise",
-  "notify.openTasks": "Ouvrir Tasks"
+  "notify.openTasks": "Ouvrir Tasks",
+  "panel.gateAnswerPlaceholder": "Votre réponse… (choisissez une option ou écrivez, Entrée = envoyer)",
+  "panel.send": "Envoyer"
 }

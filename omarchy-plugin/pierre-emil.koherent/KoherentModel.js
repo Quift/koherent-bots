@@ -30,8 +30,37 @@ function shortDate(raw) {
   return neutralizeMarkup(s, 16)
 }
 
+// Structured ask from a kanban_block reason: "Subject: …\nNeed: …\nWhy: …\nHow to reply: …".
+// Options are the quoted answers in "How to reply" (e.g. "A", "B", "Evola: volym").
+function parseAsk(raw) {
+  var s = String(raw || "")
+  function field(name) {
+    var re = new RegExp("(?:^|\\n)\\s*" + name + ":\\s*([\\s\\S]*?)(?=\\n\\s*(?:Subject|Need|Why|How to reply):|$)", "i")
+    var m = s.match(re)
+    return m ? m[1].trim() : ""
+  }
+  var subject = field("Subject")
+  var need = field("Need")
+  var how = field("How to reply")
+  var options = []
+  var quoted = /["\u201C\u201D]([^"\u201C\u201D\n]{1,40})["\u201C\u201D]/g
+  var m
+  while ((m = quoted.exec(how)) !== null && options.length < 6) {
+    var o = m[1].trim()
+    if (o && options.indexOf(o) < 0 && !/^approved?$/i.test(o)) options.push(o)
+  }
+  return {
+    subject: subject,
+    need: need,
+    how: how,
+    options: options,
+    needsInput: need !== "" || how !== ""
+  }
+}
+
 function parseCaseRow(c) {
   if (!c || typeof c !== "object" || !isValidId(c.id)) return null
+  var ask = parseAsk(c.gate_prompt || "")
   return {
     id: String(c.id),
     title: neutralizeMarkup(c.title, 96),
@@ -42,7 +71,11 @@ function parseCaseRow(c) {
     isNow: c.is_now === true,
     dueAt: shortDate(c.due_at || c.planned_start || ""),
     hermesId: c.hermes_task_id && isValidId(c.hermes_task_id) ? String(c.hermes_task_id) : "",
-    prompt: neutralizeMarkup(c.gate_prompt || c.status_detail || "", 160)
+    prompt: neutralizeMarkup(ask.need || c.gate_prompt || c.status_detail || "", 600),
+    askSubject: neutralizeMarkup(ask.subject, 160),
+    askHow: neutralizeMarkup(ask.how, 300),
+    askOptions: ask.options.map(function(o) { return neutralizeMarkup(o, 40) }),
+    needsInput: ask.needsInput
   }
 }
 

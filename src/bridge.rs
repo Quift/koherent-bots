@@ -186,6 +186,8 @@ struct Card {
     last_failure_error: Option<String>,
     idempotency_key: Option<String>,
     last_comment: Option<String>,
+    /// Payload JSON of the card's latest `blocked` event (holds the structured ask).
+    last_block_payload: Option<String>,
 }
 
 impl Card {
@@ -421,14 +423,14 @@ impl<'a> Bridge<'a> {
                     // record stays so that no new gate is opened for it. If the case is later
                     // handed back to an agent (or closed), this branch picks that up.
                 } else if case.status != Status::Closed {
-                    let prompt = card
-                        .last_comment
-                        .clone()
-                        .or_else(|| card.result.clone())
-                        .or_else(|| card.last_failure_error.clone())
-                        .unwrap_or_else(|| {
-                            format!("Hermes 1.0 card {} is {}", card.id, card.status)
-                        });
+                    let prompt = crate::hermes1::gate_prompt_for_card(
+                        &card.id,
+                        &card.status,
+                        card.last_block_payload.as_deref(),
+                        card.last_comment.as_deref(),
+                        card.result.as_deref(),
+                        card.last_failure_error.as_deref(),
+                    );
                     self.api.post(
                         &format!("/api/v1/cases/{}/gate", seg(&case_id)),
                         &json!({ "prompt": prompt, "target_human": self.me.id }),
@@ -908,6 +910,7 @@ impl<'a> Bridge<'a> {
             last_failure_error: r.get(6)?,
             idempotency_key: r.get(7)?,
             last_comment: r.get(8)?,
+            last_block_payload: r.get(9)?,
         })
     }
 
@@ -915,7 +918,9 @@ impl<'a> Bridge<'a> {
         "SELECT t.id, t.title, t.body, t.assignee, t.status, t.result,
             t.last_failure_error, t.idempotency_key,
             (SELECT c.body FROM task_comments c WHERE c.task_id = t.id
-              ORDER BY c.created_at DESC, c.id DESC LIMIT 1)
+              ORDER BY c.created_at DESC, c.id DESC LIMIT 1),
+            (SELECT e.payload FROM task_events e WHERE e.task_id = t.id AND e.kind = 'blocked'
+              ORDER BY e.id DESC LIMIT 1)
          FROM tasks t";
 
     fn list_cards(&self) -> Result<Vec<Card>> {

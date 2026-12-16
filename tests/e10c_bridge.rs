@@ -851,7 +851,10 @@ fn a_case_closed_by_the_human_does_not_wake_its_blocked_card() {
     assert_eq!(st, 200);
 
     let rep = sync(&server, &f.pe_token, &kanban);
-    assert_eq!(rep["unblocked_from_server"], 0, "a closed case is not an answer");
+    assert_eq!(
+        rep["unblocked_from_server"], 0,
+        "a closed case is not an answer"
+    );
     assert_eq!(rep["closed_on_server"], 1);
     let st = card_status(&kanban, &card);
     assert!(
@@ -904,8 +907,14 @@ fn a_gate_answered_by_a_human_takeover_leaves_the_card_blocked() {
 
     for _ in 0..3 {
         let rep = sync(&server, &f.pe_token, &kanban);
-        assert_eq!(rep["unblocked_from_server"], 0, "a takeover is not a hand-back");
-        assert_eq!(rep["gates_synced"], 0, "no new gate for the case the human holds");
+        assert_eq!(
+            rep["unblocked_from_server"], 0,
+            "a takeover is not a hand-back"
+        );
+        assert_eq!(
+            rep["gates_synced"], 0,
+            "no new gate for the case the human holds"
+        );
         assert_eq!(card_status(&kanban, &card), "blocked");
     }
     // Even if the card were nudged to running by hand, the human keeps the case: the server row
@@ -1116,4 +1125,48 @@ fn a_server_database_has_no_hermes_tables_but_still_scans_documents() {
     std::fs::write(&file, "x").unwrap();
     db.verify_document(&pe, &doc.id).unwrap();
     assert!(!db.has_hermes_tables());
+}
+
+/// The gate shows the worker's structured ask (`kanban_block` reason), not its latest comment,
+/// which is usually a long run report that buries the question (Calibre card, 2026-12-16: the
+/// panel showed "Run 680 (archivist): Woke up on…" and the human pressed Approve three times).
+#[test]
+fn gate_prompt_is_the_block_reason_not_the_run_report() {
+    let f = fixture();
+    let server = start_server(&f.server_db);
+    let kanban = kanban_path(&f, "pe");
+    let case = "pe-client";
+    sync(&server, &f.pe_token, &kanban);
+    let card = card_id_for(&kanban, case);
+    set_card(&kanban, &card, "running", None);
+    sync(&server, &f.pe_token, &kanban);
+
+    let ask = "Subject: Titeldubbletter\nNeed: Välj A eller B.\nWhy: Merge beror på regeln.\nHow to reply: Svara \"A\" eller \"B\".";
+    {
+        let sql = Connection::open(&kanban).unwrap();
+        // An older block whose reason must not win over the newest one.
+        sql.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?1, 1, 'blocked', ?2, 1799999000)",
+            params![card, json!({ "reason": "Subject: gammal fråga" }).to_string()],
+        )
+        .unwrap();
+        sql.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?1, 2, 'blocked', ?2, 1800000000)",
+            params![card, json!({ "reason": ask, "kind": "needs_input" }).to_string()],
+        )
+        .unwrap();
+    }
+    comment(
+        &kanban,
+        &card,
+        "archivist",
+        "Run 680 (archivist): Woke up on the Approved reply. Nothing has been changed.",
+        1_800_000_001,
+    );
+    set_card(&kanban, &card, "blocked", None);
+    let rep = sync(&server, &f.pe_token, &kanban);
+    assert_eq!(rep["gates_synced"], 1);
+    let row = case_row(&f.server_db, case);
+    assert_eq!(row["agent_state"], "blocked_on_human");
+    assert_eq!(row["gate_prompt"], ask);
 }

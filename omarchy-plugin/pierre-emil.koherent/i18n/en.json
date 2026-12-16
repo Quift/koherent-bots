@@ -37,5 +37,7 @@
   "panel.docsStale": "%1 docs stale",
   "panel.keysHint": "1-4 views · n new · / filter · j/k move · f focus · a hermes · d done",
   "notify.gateTitle": "Koherent — Decision Needed",
-  "notify.openTasks": "Open Tasks"
+  "notify.openTasks": "Open Tasks",
+  "panel.gateAnswerPlaceholder": "Your answer… (pick an option or type, Enter = send)",
+  "panel.send": "Send"
 }

@@ -125,6 +125,39 @@ pub(crate) fn hermes_priority_int(p: Priority) -> i64 {
     }
 }
 
+/// Text a human sees for a blocked/failed Hermes 1.0 card.
+///
+/// A `kanban_block` reason (the structured ask: `Subject/Need/Why/How to reply`) wins over the
+/// latest comment, which is usually a long run report that buries the question. Only a card that
+/// is `blocked` right now uses its latest `blocked` event; a `failed` card falls back to the
+/// comment, result or error as before.
+pub fn gate_prompt_for_card(
+    card_id: &str,
+    status: &str,
+    block_payload: Option<&str>,
+    latest_comment: Option<&str>,
+    result: Option<&str>,
+    last_error: Option<&str>,
+) -> String {
+    let reason = if status == "blocked" {
+        block_payload
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+            .and_then(|v| {
+                v.get("reason")
+                    .and_then(|r| r.as_str())
+                    .map(|r| r.trim().to_string())
+            })
+            .filter(|r| !r.is_empty())
+    } else {
+        None
+    };
+    reason
+        .or_else(|| latest_comment.map(str::to_string))
+        .or_else(|| result.map(str::to_string))
+        .or_else(|| last_error.map(str::to_string))
+        .unwrap_or_else(|| format!("Hermes 1.0 card {card_id} is {status}"))
+}
+
 fn query_cards_from_conn(conn: &Connection) -> Vec<(HermesCardSummary, Option<String>)> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT t.id, t.title, t.status, COALESCE(t.assignee, 'default'), t.block_kind,
@@ -545,7 +578,8 @@ impl Database {
         let mut stmt = hconn.prepare(
             "SELECT t.id, t.title, COALESCE(t.body, ''), t.status, t.result, t.last_failure_error,
                     t.idempotency_key,
-                    (SELECT c.body FROM task_comments c WHERE c.task_id = t.id ORDER BY c.created_at DESC LIMIT 1)
+                    (SELECT c.body FROM task_comments c WHERE c.task_id = t.id ORDER BY c.created_at DESC LIMIT 1),
+                    (SELECT e.payload FROM task_events e WHERE e.task_id = t.id AND e.kind = 'blocked' ORDER BY e.id DESC LIMIT 1)
              FROM tasks t
              WHERE t.status != 'archived'
              ORDER BY t.created_at ASC",
@@ -561,11 +595,12 @@ impl Database {
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        for (hid, htitle, hbody, hstatus, hresult, herr, hidem, hcomment) in rows {
+        for (hid, htitle, hbody, hstatus, hresult, herr, hidem, hcomment, hblock) in rows {
             if hstatus != "done" && hstatus != "cancelled" {
                 report.active_hermes_cards += 1;
             }
@@ -676,10 +711,14 @@ impl Database {
                 }
                 "blocked" | "failed" => {
                     if current.agent_state != AgentState::BlockedOnHuman {
-                        let prompt = hcomment
-                            .or(hresult.clone())
-                            .or(herr)
-                            .unwrap_or_else(|| format!("Hermes 1.0 card {hid} is {hstatus}"));
+                        let prompt = gate_prompt_for_card(
+                            &hid,
+                            &hstatus,
+                            hblock.as_deref(),
+                            hcomment.as_deref(),
+                            hresult.as_deref(),
+                            herr.as_deref(),
+                        );
                         let hermes_actor = self
                             .get_actor("hermes")?
                             .unwrap_or_else(|| sys_actor.clone());
@@ -1083,4 +1122,68 @@ impl Database {
 /// A human assignee (the case sits with a person, e.g. after a gate) never stays on a running card.
 fn actor_is_assignee(case: &Case, actor: &Actor) -> bool {
     case.assignee_id == actor.id
+}
+
+#[cfg(test)]
+mod gate_prompt_tests {
+    use super::gate_prompt_for_card;
+
+    #[test]
+    fn block_reason_wins_for_a_blocked_card() {
+        let payload = r#"{"reason": "Subject: X\nNeed: A eller B?", "kind": "needs_input"}"#;
+        assert_eq!(
+            gate_prompt_for_card(
+                "hk_1",
+                "blocked",
+                Some(payload),
+                Some("Run 1: lång rapport"),
+                None,
+                None
+            ),
+            "Subject: X\nNeed: A eller B?"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_comment_result_error() {
+        assert_eq!(
+            gate_prompt_for_card("hk_1", "blocked", None, Some("c"), Some("r"), None),
+            "c"
+        );
+        assert_eq!(
+            gate_prompt_for_card("hk_1", "blocked", Some("not json"), None, Some("r"), None),
+            "r"
+        );
+        assert_eq!(
+            gate_prompt_for_card(
+                "hk_1",
+                "blocked",
+                Some(r#"{"reason": "  "}"#),
+                None,
+                None,
+                Some("e")
+            ),
+            "e"
+        );
+        assert_eq!(
+            gate_prompt_for_card("hk_1", "blocked", None, None, None, None),
+            "Hermes 1.0 card hk_1 is blocked"
+        );
+    }
+
+    #[test]
+    fn a_failed_card_ignores_an_old_block_reason() {
+        let payload = r#"{"reason": "gammal fråga"}"#;
+        assert_eq!(
+            gate_prompt_for_card(
+                "hk_1",
+                "failed",
+                Some(payload),
+                Some("kraschade"),
+                None,
+                None
+            ),
+            "kraschade"
+        );
+    }
 }

@@ -263,7 +263,7 @@ BarWidget {
 
   function replyHermes(caseOrHermesId, rawMessage) {
     if (!KoherentModel.isValidId(caseOrHermesId)) return
-    var msg = KoherentModel.neutralizeMarkup(rawMessage, 240)
+    var msg = KoherentModel.neutralizeMarkup(rawMessage, 1000)
     if (!msg) return
     Quickshell.execDetached([
       root.koherentBin,

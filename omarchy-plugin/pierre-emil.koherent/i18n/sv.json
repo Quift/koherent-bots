@@ -37,5 +37,7 @@
   "panel.docsStale": "%1 dok inaktuella",
   "panel.keysHint": "1-4 vyer · n ny · / sök · j/k flytta · f fokus · a hermes · d klar",
   "notify.gateTitle": "Koherent — Beslut krävs",
-  "notify.openTasks": "Öppna Tasks"
+  "notify.openTasks": "Öppna Tasks",
+  "panel.gateAnswerPlaceholder": "Ditt svar… (klicka ett alternativ eller skriv, Enter = skicka)",
+  "panel.send": "Skicka"
 }

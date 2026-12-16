@@ -22,6 +22,8 @@ Panel {
   property int cursorIndex: 0
   property string replyTargetId: ""
   property string replyTargetTitle: ""
+  // True while an inline gate answer field has focus (keeps j/k/1-4 out of the text).
+  property bool gateFieldFocused: false
 
   readonly property var tabOrder: ["today", "cases", "hermes", "alerts"]
 
@@ -176,7 +178,7 @@ Panel {
 
       implicitHeight: Math.min(Style.space(560), mainColumn.implicitHeight)
       anchors.fill: parent
-      blocked: quickAddField.activeFocus || filterField.activeFocus || replyField.activeFocus
+      blocked: quickAddField.activeFocus || filterField.activeFocus || replyField.activeFocus || root.gateFieldFocused
 
       onMoveRequested: function(dx, dy) {
         if (dx !== 0) root.stepTab(dx)
@@ -547,18 +549,118 @@ Panel {
                     Text {
                       width: parent.width
                       textFormat: Text.PlainText
+                      visible: modelData.askSubject !== ""
+                      text: modelData.askSubject
+                      color: root.contentForeground
+                      font.family: root.contentFontFamily
+                      font.pixelSize: Style.font.caption
+                      wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
                       visible: modelData.prompt !== ""
                       text: modelData.prompt
                       color: Qt.darker(root.contentForeground, 1.15)
                       font.family: root.contentFontFamily
                       font.pixelSize: Style.font.caption
                       wrapMode: Text.WordWrap
+                      maximumLineCount: 12
+                      elide: Text.ElideRight
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      visible: modelData.askHow !== ""
+                      text: "↪ " + modelData.askHow
+                      color: Qt.darker(root.contentForeground, 1.35)
+                      font.family: root.contentFontFamily
+                      font.pixelSize: Style.font.caption
+                      font.italic: true
+                      wrapMode: Text.WordWrap
+                      maximumLineCount: 4
+                      elide: Text.ElideRight
+                    }
+
+                    // A question (needs_input): answer here. Option chips fill the field;
+                    // Enter or Skicka sends. No Approve button: a generic "Approved" is not an answer.
+                    Flow {
+                      width: parent.width
+                      spacing: Style.space(4)
+                      visible: modelData.needsInput && modelData.askOptions.length > 0
+
+                      Repeater {
+                        model: modelData.askOptions
+
+                        Button {
+                          required property string modelData
+                          text: modelData
+                          bordered: true
+                          focusable: false
+                          foreground: root.contentForeground
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(2)
+                          onClicked: {
+                            var cur = gateAnswer.text.trim()
+                            gateAnswer.text = cur === "" ? modelData : cur + ", " + modelData
+                            gateAnswer.forceActiveFocus()
+                          }
+                        }
+                      }
+                    }
+
+                    TextField {
+                      id: gateAnswer
+                      width: parent.width
+                      visible: modelData.needsInput
+                      placeholderText: root.t("panel.gateAnswerPlaceholder")
+                      foreground: root.contentForeground
+                      font.family: root.contentFontFamily
+                      font.pixelSize: Style.font.caption
+
+                      onActiveFocusChanged: root.gateFieldFocused = activeFocus
+
+                      function send() {
+                        if (hostWidget && gateAnswer.text.trim() !== "") {
+                          hostWidget.replyHermes(modelData.id, gateAnswer.text)
+                          gateAnswer.text = ""
+                        }
+                        root.focusKeyCatcher()
+                      }
+
+                      Keys.onPressed: function(event) {
+                        if (event.key === Qt.Key_Escape) {
+                          gateAnswer.text = ""
+                          root.focusKeyCatcher()
+                          event.accepted = true
+                        } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                          gateAnswer.send()
+                          event.accepted = true
+                        }
+                      }
                     }
 
                     Row {
                       spacing: Style.space(6)
 
                       Button {
+                        visible: modelData.needsInput
+                        text: root.t("panel.send")
+                        selected: true
+                        bordered: true
+                        focusable: false
+                        foreground: root.contentForeground
+                        fontSize: Style.font.caption
+                        horizontalPadding: Style.space(10)
+                        verticalPadding: Style.space(3)
+                        onClicked: gateAnswer.send()
+                      }
+
+                      Button {
+                        visible: !modelData.needsInput
                         text: root.t("panel.approve")
                         selected: true
                         bordered: true
@@ -571,6 +673,7 @@ Panel {
                       }
 
                       Button {
+                        visible: !modelData.needsInput
                         text: root.t("panel.reply")
                         bordered: true
                         focusable: false
