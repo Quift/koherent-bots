@@ -264,7 +264,33 @@ fn ai_native_crm_mass_create_dispatch_artifacts_and_tenant_fence() {
         .unwrap();
     assert_eq!(custom_st.position, 11);
 
-    // 12. MCP tool call roundtrip
+    // 12. Tag updates, multi-tag AND filtering & facets
+    let tagged = db
+        .crm_update_account_tags(
+            &pe,
+            &a1.id,
+            &["Vita-Flackar".into(), "prio-jan".into()],
+            &[],
+            None,
+        )
+        .unwrap();
+    assert_eq!(tagged.tags, vec!["prio-jan", "vita-flackar"]);
+    let by_tag = db
+        .crm_list_accounts(
+            &pe,
+            &CrmAccountFilter {
+                org_id: Some("publierai".into()),
+                tag: Some("vita-flackar,prio-jan".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_tag.len(), 1);
+    assert_eq!(by_tag[0].id, a1.id);
+    let facets = db.crm_account_facets(&pe, Some("publierai")).unwrap();
+    assert!(facets.tags.iter().any(|(t, n)| t == "vita-flackar" && *n == 1));
+
+    // 13. MCP tool call roundtrip
     let mcp_req = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 42,

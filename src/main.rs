@@ -863,10 +863,21 @@ enum CrmAccountCommands {
         country: Option<String>,
         #[arg(long)]
         tier: Option<String>,
+        /// Filter by tag (comma-separated for AND)
+        #[arg(long)]
+        tag: Option<String>,
         #[arg(long)]
         q: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Add or remove tags on an account
+    Tag {
+        account_id: String,
+        #[arg(long)]
+        add: Vec<String>,
+        #[arg(long)]
+        remove: Vec<String>,
     },
     Add {
         #[arg(long)]
@@ -991,6 +1002,8 @@ enum CrmDealCommands {
         country: Option<String>,
         #[arg(long)]
         tier: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
         #[arg(long)]
         q: Option<String>,
         #[arg(long)]
@@ -3202,7 +3215,7 @@ fn run_crm_local(
 ) -> Result<()> {
     match action {
         CrmCommands::Account { action } => match action {
-            CrmAccountCommands::List { org, segment, country, tier, q, limit } => {
+            CrmAccountCommands::List { org, segment, country, tier, tag, q, limit } => {
                 let accs = db.crm_list_accounts(
                     actor,
                     &CrmAccountFilter {
@@ -3210,6 +3223,7 @@ fn run_crm_local(
                         segment,
                         country,
                         tier,
+                        tag,
                         q,
                         limit: Some(limit),
                         ..Default::default()
@@ -3219,12 +3233,25 @@ fn run_crm_local(
                     println!("{}", serde_json::to_string_pretty(&accs)?);
                 } else {
                     for a in &accs {
+                        let tstr = if a.tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" tags=[{}]", a.tags.join(","))
+                        };
                         println!(
-                            "[{}] {:14} {:12} {:2} {:32} contacts={} deals={} id={}",
-                            a.tier, a.org_id, a.segment, a.country, a.name, a.contact_count, a.deal_count, a.id
+                            "[{}] {:14} {:12} {:2} {:32} contacts={} deals={} id={}{}",
+                            a.tier, a.org_id, a.segment, a.country, a.name, a.contact_count, a.deal_count, a.id, tstr
                         );
                     }
                     println!("({} accounts)", accs.len());
+                }
+            }
+            CrmAccountCommands::Tag { account_id, add, remove } => {
+                let acc = db.crm_update_account_tags(actor, &account_id, &add, &remove, None)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&acc)?);
+                } else {
+                    println!("Updated tags on {}: [{}]", acc.id, acc.tags.join(", "));
                 }
             }
             CrmAccountCommands::Add {
@@ -3371,7 +3398,7 @@ fn run_crm_local(
         },
         CrmCommands::Deal { action } => match action {
             CrmDealCommands::BatchCreate {
-                pipeline_id, org, segment, country, tier, q, limit, stage, priority,
+                pipeline_id, org, segment, country, tier, tag, q, limit, stage, priority,
             } => {
                 let res = db.crm_batch_create_deals(
                     actor,
@@ -3384,6 +3411,7 @@ fn run_crm_local(
                             segment,
                             country,
                             tier,
+                            tag,
                             q,
                             limit,
                             ..Default::default()
@@ -3534,7 +3562,7 @@ fn run_crm_remote(
 
     match action {
         CrmCommands::Account { action } => match action {
-            CrmAccountCommands::List { org, segment, country, tier, q, limit } => {
+            CrmAccountCommands::List { org, segment, country, tier, tag, q, limit } => {
                 let v = cfg.get_query(
                     "/api/v1/crm/accounts",
                     &[
@@ -3542,6 +3570,7 @@ fn run_crm_remote(
                         ("segment", segment.unwrap_or_default()),
                         ("country", country.unwrap_or_default()),
                         ("tier", tier.unwrap_or_default()),
+                        ("tag", tag.unwrap_or_default()),
                         ("q", q.unwrap_or_default()),
                         ("limit", limit.to_string()),
                     ],
@@ -3551,12 +3580,27 @@ fn run_crm_remote(
                     println!("{}", serde_json::to_string_pretty(&accs)?);
                 } else {
                     for a in &accs {
+                        let tstr = if a.tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" tags=[{}]", a.tags.join(","))
+                        };
                         println!(
-                            "[{}] {:14} {:12} {:2} {:32} contacts={} deals={} id={}",
-                            a.tier, a.org_id, a.segment, a.country, a.name, a.contact_count, a.deal_count, a.id
+                            "[{}] {:14} {:12} {:2} {:32} contacts={} deals={} id={}{}",
+                            a.tier, a.org_id, a.segment, a.country, a.name, a.contact_count, a.deal_count, a.id, tstr
                         );
                     }
                     println!("({} accounts)", accs.len());
+                }
+            }
+            CrmAccountCommands::Tag { account_id, add, remove } => {
+                let body = json!({ "add": add, "remove": remove });
+                let v = cfg.post(&format!("/api/v1/crm/accounts/{}/tags", seg(&account_id)), &body)?;
+                let acc: CrmAccount = serde_json::from_value(field(&v, "account")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&acc)?);
+                } else {
+                    println!("Updated tags on {}: [{}]", acc.id, acc.tags.join(", "));
                 }
             }
             CrmAccountCommands::Add {
@@ -3706,7 +3750,7 @@ fn run_crm_remote(
         },
         CrmCommands::Deal { action } => match action {
             CrmDealCommands::BatchCreate {
-                pipeline_id, org, segment, country, tier, q, limit, stage, priority,
+                pipeline_id, org, segment, country, tier, tag, q, limit, stage, priority,
             } => {
                 let body = serde_json::to_value(BatchCreateDealsRequest {
                     pipeline_id,
@@ -3717,6 +3761,7 @@ fn run_crm_remote(
                         segment,
                         country,
                         tier,
+                        tag,
                         q,
                         limit,
                         ..Default::default()

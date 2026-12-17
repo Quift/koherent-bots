@@ -282,7 +282,7 @@ pub fn handle_mcp_request(
                     },
                     {
                         "name": "koherent_crm_accounts",
-                        "description": "Search/filter target orgs in the CRM Universe by org_id, segment, country, tier (A/B/C), or query.",
+                        "description": "Search/filter target orgs in the CRM Universe by org_id, segment, country, tier (A/B/C), tag (comma-separated), or query.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -290,6 +290,7 @@ pub fn handle_mcp_request(
                                 "segment": { "type": "string" },
                                 "country": { "type": "string" },
                                 "tier": { "type": "string" },
+                                "tag": { "type": "string" },
                                 "q": { "type": "string" },
                                 "limit": { "type": "integer", "default": 50 }
                             }
@@ -623,6 +624,7 @@ fn dispatch_tool_call(
                 segment: args.get("segment").and_then(|v| v.as_str()).map(str::to_string),
                 country: args.get("country").and_then(|v| v.as_str()).map(str::to_string),
                 tier: args.get("tier").and_then(|v| v.as_str()).map(str::to_string),
+                tag: args.get("tag").and_then(|v| v.as_str()).map(str::to_string),
                 q: args.get("q").and_then(|v| v.as_str()).map(str::to_string),
                 limit: args
                     .get("limit")

@@ -210,6 +210,8 @@ pub struct CrmAccountFilter {
     pub segment: Option<String>,
     pub country: Option<String>,
     pub tier: Option<String>,
+    /// Comma-separated or single tag filter (all tags must match, case-insensitive).
+    pub tag: Option<String>,
     pub q: Option<String>,
     pub has_contact: Option<bool>,
     pub exclude_pipeline_id: Option<String>,
@@ -222,6 +224,7 @@ pub struct CrmAccountFacets {
     pub segments: Vec<(String, i64)>,
     pub countries: Vec<(String, i64)>,
     pub tiers: Vec<(String, i64)>,
+    pub tags: Vec<(String, i64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +390,8 @@ pub struct CrmDeal {
     pub account_tier: String,
     #[serde(default)]
     pub account_why_now: String,
+    #[serde(default)]
+    pub account_tags: Vec<String>,
     #[serde(default)]
     pub primary_contact_name: Option<String>,
     #[serde(default)]
@@ -832,6 +837,12 @@ impl Database {
             sql.push_str(" AND upper(a.tier) = upper(?)");
             boxed.push(Box::new(tier.trim().to_string()));
         }
+        if let Some(ref tag_str) = filter.tag {
+            for t in tag_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                sql.push_str(" AND EXISTS (SELECT 1 FROM json_each(a.tags_json) je WHERE lower(je.value) = lower(?))");
+                boxed.push(Box::new(t.to_string()));
+            }
+        }
         if let Some(ref q) = filter.q
             && !q.trim().is_empty()
         {
@@ -876,11 +887,11 @@ impl Database {
         let vis = self.visible_org_set(viewer)?;
         let allowed: Vec<String> = match org_id {
             Some(o) if vis.iter().any(|v| v == o) => vec![o.to_string()],
-            Some(_) => return Ok(CrmAccountFacets { total: 0, segments: vec![], countries: vec![], tiers: vec![] }),
+            Some(_) => return Ok(CrmAccountFacets { total: 0, segments: vec![], countries: vec![], tiers: vec![], tags: vec![] }),
             None => vis,
         };
         if allowed.is_empty() {
-            return Ok(CrmAccountFacets { total: 0, segments: vec![], countries: vec![], tiers: vec![] });
+            return Ok(CrmAccountFacets { total: 0, segments: vec![], countries: vec![], tiers: vec![], tags: vec![] });
         }
         let ph = vec!["?"; allowed.len()].join(",");
         let params_refs: Vec<&dyn rusqlite::ToSql> =
@@ -902,12 +913,81 @@ impl Database {
             Ok(out)
         };
 
+        let mut tag_stmt = self.conn.prepare(&format!(
+            "SELECT lower(je.value) AS tag, count(DISTINCT a.id) AS cnt
+             FROM crm_accounts a, json_each(a.tags_json) je
+             WHERE a.org_id IN ({ph}) AND trim(je.value) != ''
+             GROUP BY lower(je.value)
+             ORDER BY cnt DESC, tag ASC"
+        ))?;
+        let tags = tag_stmt
+            .query_map(params_refs.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
         Ok(CrmAccountFacets {
             total,
             segments: group("segment")?,
             countries: group("country")?,
             tiers: group("tier")?,
+            tags,
         })
+    }
+
+    /// Add and/or remove tags on one account (case-normalized to lowercase, deduplicated, sorted).
+    pub fn crm_update_account_tags(
+        &self,
+        actor: &Actor,
+        account_id: &str,
+        add: &[String],
+        remove: &[String],
+        replace: Option<&[String]>,
+    ) -> Result<CrmAccount> {
+        let acc = self.crm_get_account(actor, account_id)?;
+        let mut set: std::collections::BTreeSet<String> = match replace {
+            Some(list) => list
+                .iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            None => acc
+                .tags
+                .into_iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+        for t in add {
+            let clean = t.trim().to_lowercase();
+            if !clean.is_empty() {
+                set.insert(clean);
+            }
+        }
+        for t in remove {
+            let clean = t.trim().to_lowercase();
+            set.remove(&clean);
+        }
+        let tags: Vec<String> = set.into_iter().collect();
+        let json = serde_json::to_string(&tags)?;
+        self.conn.execute(
+            "UPDATE crm_accounts SET tags_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![json, now_iso(), acc.id],
+        )?;
+        self.crm_get_account(actor, &acc.id)
+    }
+
+    pub fn crm_batch_tag_accounts(
+        &self,
+        actor: &Actor,
+        account_ids: &[String],
+        add: &[String],
+        remove: &[String],
+    ) -> Result<usize> {
+        let mut updated = 0usize;
+        for aid in account_ids {
+            self.crm_update_account_tags(actor, aid, add, remove, None)?;
+            updated += 1;
+        }
+        Ok(updated)
     }
 
     // ---- Contacts ----
@@ -1404,7 +1484,7 @@ impl Database {
                         d.title, d.owner_id, d.priority, d.value_amount, d.currency, d.status,
                         d.active_case_id, d.contract_id, d.next_action_at, d.artifacts_json,
                         d.summary_md, d.stage_entered_at, d.created_at, d.updated_at,
-                        a.name, a.segment, a.country, a.tier, a.why_now,
+                        a.name, a.segment, a.country, a.tier, a.why_now, a.tags_json,
                         c.name, c.email,
                         k.agent_state
                  FROM crm_deals d
@@ -1437,7 +1517,7 @@ impl Database {
                     d.title, d.owner_id, d.priority, d.value_amount, d.currency, d.status,
                     d.active_case_id, d.contract_id, d.next_action_at, d.artifacts_json,
                     d.summary_md, d.stage_entered_at, d.created_at, d.updated_at,
-                    a.name, a.segment, a.country, a.tier, a.why_now,
+                    a.name, a.segment, a.country, a.tier, a.why_now, a.tags_json,
                     c.name, c.email,
                     k.agent_state
              FROM crm_deals d
@@ -2021,6 +2101,7 @@ fn row_to_stage(r: &rusqlite::Row<'_>) -> rusqlite::Result<CrmStage> {
 
 fn row_to_deal(r: &rusqlite::Row<'_>) -> rusqlite::Result<CrmDeal> {
     let art_str: String = r.get(15)?;
+    let tags_str: String = r.get(25)?;
     Ok(CrmDeal {
         id: r.get(0)?,
         org_id: r.get(1)?,
@@ -2047,9 +2128,10 @@ fn row_to_deal(r: &rusqlite::Row<'_>) -> rusqlite::Result<CrmDeal> {
         account_country: r.get(22)?,
         account_tier: r.get(23)?,
         account_why_now: r.get(24)?,
-        primary_contact_name: r.get(25)?,
-        primary_contact_email: r.get(26)?,
-        active_case_state: r.get(27)?,
+        account_tags: serde_json::from_str(&tags_str).unwrap_or_default(),
+        primary_contact_name: r.get(26)?,
+        primary_contact_email: r.get(27)?,
+        active_case_state: r.get(28)?,
     })
 }
 

@@ -234,6 +234,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(crm_list_accounts_handler).post(crm_upsert_account_handler),
         )
         .route("/api/v1/crm/accounts/facets", get(crm_account_facets_handler))
+        .route("/api/v1/crm/accounts/batch-tag", post(crm_batch_tag_accounts_handler))
+        .route("/api/v1/crm/accounts/{id}/tags", post(crm_update_account_tags_handler))
         .route(
             "/api/v1/crm/contacts",
             get(crm_list_contacts_handler).post(crm_upsert_contact_handler),
@@ -1697,6 +1699,7 @@ struct CrmAccountsQuery {
     segment: Option<String>,
     country: Option<String>,
     tier: Option<String>,
+    tag: Option<String>,
     q: Option<String>,
     has_contact: Option<bool>,
     exclude_pipeline_id: Option<String>,
@@ -1715,6 +1718,7 @@ async fn crm_list_accounts_handler(
         segment: q.segment,
         country: q.country,
         tier: q.tier,
+        tag: q.tag,
         q: q.q,
         has_contact: q.has_contact,
         exclude_pipeline_id: q.exclude_pipeline_id,
@@ -1722,6 +1726,48 @@ async fn crm_list_accounts_handler(
     };
     let accounts = db.crm_list_accounts(&actor, &filter)?;
     Ok(Json(serde_json::json!({ "ok": true, "accounts": accounts })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CrmUpdateTagsReq {
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+    #[serde(default)]
+    replace: Option<Vec<String>>,
+}
+
+async fn crm_update_account_tags_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CrmUpdateTagsReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let account = db.crm_update_account_tags(&actor, &id, &req.add, &req.remove, req.replace.as_deref())?;
+    Ok(Json(serde_json::json!({ "ok": true, "account": account })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CrmBatchTagReq {
+    account_ids: Vec<String>,
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+async fn crm_batch_tag_accounts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CrmBatchTagReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let updated = db.crm_batch_tag_accounts(&actor, &req.account_ids, &req.add, &req.remove)?;
+    Ok(Json(serde_json::json!({ "ok": true, "updated": updated })))
 }
 
 async fn crm_upsert_account_handler(
