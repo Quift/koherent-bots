@@ -218,6 +218,30 @@ enum Commands {
         out: Option<PathBuf>,
     },
 
+    /// E12a: the context map for a Hermes kanban card (pillar → goal → contract → project → ärende → kort)
+    Map {
+        /// Kanban card id (e.g. $HERMES_KANBAN_TASK)
+        task: String,
+        /// Lift the 45-line budget and the 100-char cap (never the tenant fence)
+        #[arg(long)]
+        full: bool,
+        /// Override the card's tenant (debug only; the §5.2 limit says: don't)
+        #[arg(long)]
+        tenant: Option<String>,
+        /// The kanban db to read the card from (env order otherwise)
+        #[arg(long)]
+        kanban_db: Option<PathBuf>,
+        /// Vault root for vault-relative paths (~/Documents/Pierre-Emil by default)
+        #[arg(long)]
+        vault_dir: Option<PathBuf>,
+    },
+
+    /// E12a: the read-only tidy scanner (proposals only, nothing applied)
+    Tidy {
+        #[command(subcommand)]
+        action: TidyCommands,
+    },
+
     /// Atomically claim the next ready agent case (queue order) or OODA task (used by Hermes cron/workers)
     Next {
         #[arg(long, default_value = "hermes-worker")]
@@ -354,6 +378,22 @@ enum Commands {
         /// Refresh once and exit (for tests / cron)
         #[arg(long)]
         once: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TidyCommands {
+    /// Scan for org_id/kaid proposals and write them as files under --out (read-only)
+    Scan {
+        /// Comma-separated jobs: org-backfill, case-link
+        #[arg(long)]
+        jobs: String,
+        /// Output directory (default ~/.local/share/koherent/tidy/)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// The kanban db to read cards from (env order otherwise)
+        #[arg(long)]
+        kanban_db: Option<PathBuf>,
     },
 }
 
@@ -815,6 +855,8 @@ async fn main() -> Result<()> {
         let refused = match &cli.command {
             Commands::Mcp => Some("mcp"),
             Commands::Serve { .. } => Some("serve"),
+            // E12a: tidy runs against a local koherent.db or a copy, like import-vault.
+            Commands::Tidy { .. } => Some("tidy scan"),
             _ => None,
         };
         if let Some(name) = refused {
@@ -893,6 +935,10 @@ async fn main() -> Result<()> {
             std::process::exit(code);
         }
         return Ok(());
+    }
+
+    if matches!(cli.command, Commands::Map { .. } | Commands::Tidy { .. }) {
+        return run_readonly_local(&cli.db, &cli.actor, cli.json, cli.command);
     }
 
     let db = Database::open(&cli.db)?;
@@ -1860,9 +1906,80 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Map { .. } | Commands::Tidy { .. } => {
+            unreachable!("map/tidy are dispatched read-only before Database::open")
+        }
         Commands::Mcp | Commands::Serve { .. } | Commands::Watch { .. } => unreachable!(),
     }
 
+    Ok(())
+}
+
+/// E12a: `map` and `tidy scan` in local mode. They only ever open the database read-only and are
+/// dispatched BEFORE `Database::open` / `ensure_actor` (which create the file, migrate the schema
+/// and write actor rows plus bar/calendar snapshots next to it) — contract §4.1, C1.
+fn run_readonly_local(
+    db_path: &std::path::Path,
+    actor: &str,
+    json: bool,
+    command: Commands,
+) -> Result<()> {
+    match command {
+        Commands::Map {
+            task,
+            full,
+            tenant,
+            kanban_db,
+            vault_dir,
+        } => {
+            let opts = koherent::cardmap::MapOpts {
+                task,
+                full,
+                tenant,
+                kanban_db,
+                vault_dir,
+            };
+            match koherent::cardmap::run_local(db_path, actor, &opts) {
+                Ok(out) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&out.json)?);
+                    } else {
+                        print!("{}", out.markdown);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("koherent: {e}");
+                    std::process::exit(e.code as i32);
+                }
+            }
+        }
+        Commands::Tidy { action } => match action {
+            TidyCommands::Scan {
+                jobs,
+                out,
+                kanban_db,
+            } => {
+                let jobs: Vec<String> = jobs
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let opts = koherent::tidy::ScanOpts {
+                    jobs,
+                    out,
+                    kanban_db,
+                };
+                match koherent::tidy::run_scan(db_path, &opts) {
+                    Ok(text) => print!("{text}"),
+                    Err(e) => {
+                        eprintln!("koherent: {e}");
+                        std::process::exit(e.code as i32);
+                    }
+                }
+            }
+        },
+        _ => unreachable!("run_readonly_local only handles map/tidy"),
+    }
     Ok(())
 }
 
@@ -2564,6 +2681,35 @@ fn run_client(
         Commands::Token { .. } => return Err(ClientError::unsupported("token create").into()),
         Commands::Storage { .. } => return Err(ClientError::unsupported("storage").into()),
         Commands::Hermes { action } => run_client_hermes(cfg, as_json, action)?,
+        Commands::Map {
+            task,
+            full,
+            tenant,
+            kanban_db,
+            vault_dir,
+        } => {
+            let opts = koherent::cardmap::MapOpts {
+                task,
+                full,
+                tenant,
+                kanban_db,
+                vault_dir,
+            };
+            match koherent::cardmap::run_remote(cfg, &opts) {
+                Ok(out) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&out.json)?);
+                    } else {
+                        print!("{}", out.markdown);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("koherent: {e}");
+                    std::process::exit(e.code as i32);
+                }
+            }
+        }
+        Commands::Tidy { .. } => unreachable!("tidy is refused in client mode before run_client"),
         Commands::Mcp => return Err(ClientError::unsupported("mcp").into()),
         Commands::Serve { .. } => return Err(ClientError::unsupported("serve").into()),
         Commands::Watch { .. } => unreachable!("watch is handled before run_client"),

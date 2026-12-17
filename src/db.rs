@@ -185,6 +185,44 @@ impl std::fmt::Display for DbError {
 
 impl std::error::Error for DbError {}
 
+/// Skrivskyddad anslutning (`SQLITE_OPEN_READ_ONLY`) som inte skapar några filer bredvid
+/// databasen. En databas i WAL-läge får annars `-shm`/`-wal` skapade av en ren läsare. När ingen
+/// skrivare är aktiv (ingen `-shm` och en tom eller saknad `-wal`, t.ex. en `.backup`-kopia eller
+/// en 0400-spegel) öppnas den därför `immutable=1` (ingen låsning, ingen sidofil). Finns en
+/// `-wal` med innehåll eller en `-shm` (en levande skrivare) öppnas den på vanligt sätt så att
+/// läsaren ser en konsistent bild.
+pub fn open_ro_connection(path: &Path) -> rusqlite::Result<Connection> {
+    use rusqlite::OpenFlags;
+    let side = |suffix: &str| {
+        let mut s = path.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+    let wal_bytes = std::fs::metadata(side("-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let quiet = wal_bytes == 0 && !side("-shm").exists();
+    if quiet
+        && path.is_file()
+        && let Some(p) = path.to_str()
+    {
+        let enc = p
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        return Connection::open_with_flags(
+            format!("file:{enc}?mode=ro&immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        );
+    }
+    Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
@@ -260,6 +298,19 @@ impl Database {
         };
         db.init(true)?;
         Ok(db)
+    }
+
+    /// E12a: opens an existing database strictly read-only (`SQLITE_OPEN_READ_ONLY`): no schema
+    /// init, no migration, no seeding, no snapshot files. `koherent map` and `koherent tidy scan`
+    /// use it so that a run can never change the file (contracts/e12-kontextkarta.md C1).
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        let conn = open_ro_connection(path)
+            .with_context(|| format!("kan inte öppna databasen {} skrivskyddat", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(Self {
+            conn,
+            snapshot_dir: None,
+        })
     }
 
     /// True when `name` exists as a table in this database.

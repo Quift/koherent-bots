@@ -1,6 +1,8 @@
 pub mod bridge;
 pub mod caldav;
+pub mod cardmap;
 pub mod client;
+pub mod context;
 pub mod db;
 pub mod gcal;
 pub mod hermes1;
@@ -16,6 +18,7 @@ pub mod records;
 pub mod records_import;
 pub mod server;
 pub mod storage;
+pub mod tidy;
 pub mod vault;
 pub mod visibility;
 pub mod watch;
