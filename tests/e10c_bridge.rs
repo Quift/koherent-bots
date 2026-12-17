@@ -1170,3 +1170,72 @@ fn gate_prompt_is_the_block_reason_not_the_run_report() {
     assert_eq!(row["agent_state"], "blocked_on_human");
     assert_eq!(row["gate_prompt"], ask);
 }
+
+/// Cross-laptop gate approval/reply: Solveig has no local kanban card for a shared `famille`
+/// case owned by Pierre-Emil, yet clicking Approve or answering in her Tasks panel resolves the
+/// gate on the server and Pierre-Emil's next `hermes sync` wakes his local card with her answer.
+#[test]
+fn second_laptop_can_reply_and_resolve_shared_gate_without_local_card() {
+    let f = fixture();
+    let server = start_server(&f.server_db);
+    let pe_kanban = kanban_path(&f, "pe");
+    let sv_kanban = kanban_path(&f, "sv");
+    let case = "pe-famille";
+
+    // Pierre-Emil's laptop dispatches `pe-famille` and its worker opens a human gate.
+    sync(&server, &f.pe_token, &pe_kanban);
+    let card = card_id_for(&pe_kanban, case);
+    set_card(&pe_kanban, &card, "running", None);
+    sync(&server, &f.pe_token, &pe_kanban);
+    comment(
+        &pe_kanban,
+        &card,
+        "archivist",
+        "Subject: Bekräfta\nNeed: Godkänn eller välj B",
+        1_800_000_050,
+    );
+    set_card(&pe_kanban, &card, "blocked", None);
+    let rep = sync(&server, &f.pe_token, &pe_kanban);
+    assert_eq!(rep["gates_synced"], 1);
+    assert_eq!(
+        case_row(&f.server_db, case)["agent_state"],
+        "blocked_on_human"
+    );
+
+    // Solveig's laptop has NO local kanban card for `pe-famille`, yet she clicks Approve/Reply.
+    let sv_fallback = sv_kanban.with_file_name("must-not-exist-sv.db");
+    let out = run_as(
+        &server,
+        &f.sv_token,
+        &sv_fallback,
+        &[
+            "hermes",
+            "reply",
+            case,
+            "--message",
+            "Approved from Solveig Tasks panel",
+            "--kanban-db",
+            sv_kanban.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "Solveig reply failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Server gate is now resolved and handed back to the agent.
+    let row = case_row(&f.server_db, case);
+    assert_eq!(row["agent_state"], "queued");
+    assert!(
+        row["status_detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Approved from Solveig Tasks panel")
+    );
+
+    // Pierre-Emil's next sync picks up Solveig's decision and wakes his local Hermes card.
+    let rep = sync(&server, &f.pe_token, &pe_kanban);
+    assert_eq!(rep["unblocked_from_server"], 1);
+    assert_eq!(card_status(&pe_kanban, &card), "ready");
+}

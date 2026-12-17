@@ -24,7 +24,7 @@ use crate::hermes1::{
 use crate::models::{
     Actor, AgentState, Case, HermesSyncReport, Priority, Project, Status, Task, Visibility,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -753,12 +753,36 @@ impl<'a> Bridge<'a> {
 
     /// `koherent hermes reply <case|card> --message M`: answers the human wait of a card.
     pub fn reply(&mut self, case_or_card: &str, message: &str) -> Result<()> {
-        let card = match self.card_by_id(case_or_card)? {
-            Some(c) => c,
+        let local_card = match self.card_by_id(case_or_card)? {
+            Some(c) => Some(c),
             None => self
                 .card_by_key(&format!("koherent:{case_or_card}"))?
-                .or(self.card_by_bridge_case(case_or_card)?)
-                .ok_or_else(|| anyhow!("inget kort på den här datorn för '{case_or_card}'"))?,
+                .or(self.card_by_bridge_case(case_or_card)?),
+        };
+        let Some(card) = local_card else {
+            // Cross-laptop shared gate: no local kanban card on this machine, so resolve the
+            // open human gate on the server directly. The owner laptop's next `hermes sync`
+            // picks up the server resolution (`unblocked_from_server`) and wakes its local card.
+            if let Some((case, _)) = self.api.fetch_case(case_or_card)?
+                && case.agent_state == AgentState::BlockedOnHuman
+            {
+                let next_assignee = if case.assignee_id.starts_with("hermes") {
+                    case.assignee_id.clone()
+                } else {
+                    "hermes".to_string()
+                };
+                self.api.post(
+                    &format!("/api/v1/cases/{}/resolve-gate", seg(&case.id)),
+                    &json!({ "decision": message, "next_assignee": next_assignee }),
+                )?;
+                if let Some(hid) = case.hermes_task_id.as_deref()
+                    && !hid.is_empty()
+                {
+                    self.retire_alert(&format!("hermes-gate:{hid}"));
+                }
+                return Ok(());
+            }
+            bail!("inget kort på den här datorn för '{case_or_card}'");
         };
         let case_id = self
             .bridge_case_id(&card.id)?
