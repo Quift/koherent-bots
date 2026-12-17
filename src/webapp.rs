@@ -972,6 +972,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
               <div><strong>Beslutsfattare (roll):</strong> ${esc(a.decision_maker_role || '-')}</div>
               <div><strong>Webb:</strong> ${a.website ? `<a href="${esc(a.website)}" target="_blank" style="color:var(--accent);">${esc(a.website)}</a>` : '-'}</div>
             </div>
+            ${d.summary_md ? `
+              <h3 style="margin-top:12px;">Manus / Deal-kontext</h3>
+              <pre style="white-space:pre-wrap;font-family:var(--font);font-size:12px;background:var(--panel);border:1px solid var(--border);border-radius:4px;padding:10px;margin:0;max-height:240px;overflow-y:auto;">${esc(d.summary_md)}</pre>
+            ` : ''}
             <h3 style="margin-top:12px;">Kontakter (${res.detail.contacts.length})</h3>
             ${res.detail.contacts.map(c => `
               <div style="font-size:12px;padding:4px 0;border-bottom:1px solid var(--border);">
