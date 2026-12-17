@@ -741,6 +741,9 @@ impl Database {
         // E13: AI-native sales & CRM pipelines (accounts, contacts, pipelines, stages, deals, interactions).
         self.init_crm()?;
 
+        // E14: multi-entity ledger, BAS 2026 / SIE 4, household budget, consulting time & Cool Company invoicing.
+        self.init_finance()?;
+
         self.seed_default_actors()?;
         self.seed_default_orgs()?;
         Ok(())

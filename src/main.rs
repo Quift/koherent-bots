@@ -6,6 +6,11 @@ use koherent::crm::{
     CrmInteraction, CrmPipeline, CrmPipelineBoard, CrmStage, MoveDealResult, NewCrmAccount,
     NewCrmContact, NewCrmInteraction, NewCrmPipeline, NewCrmStage, BatchCreateDealsResult,
 };
+use koherent::finance::{
+    ConsultingSummary, FinBook, FinInvoice, FinTimeEntry, FinVoucher, FinancialReport,
+    HouseholdBudgetReport, NewFinBook, NewFinInvoice, NewFinTimeEntry, NewFinVoucher,
+    NewFinVoucherLine,
+};
 use koherent::db::Database;
 use koherent::hermes1::default_hermes_kanban_db;
 use koherent::mcp::run_mcp_stdio;
@@ -348,6 +353,12 @@ enum Commands {
     Crm {
         #[command(subcommand)]
         action: CrmCommands,
+    },
+
+    /// E14 Multi-Entity Ledger, BAS 2026 / SIE 4, Household Budget & Consulting Billing
+    Fin {
+        #[command(subcommand)]
+        action: FinCommands,
     },
 
     /// One-time Vault cutover migration (pre-flight backup -> import -> personal/ & professional/ -> retire planning/)
@@ -2101,6 +2112,7 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Crm { action } => run_crm_local(&db, &actor, action, cli.json)?,
+        Commands::Fin { action } => run_fin_local(&db, &actor, action, cli.json)?,
         Commands::MigrateVault {
             vault_dir,
             cutover,
@@ -2726,6 +2738,7 @@ fn run_client(
             }
         },
         Commands::Crm { action } => run_crm_remote(cfg, action, as_json)?,
+        Commands::Fin { action } => run_fin_remote(cfg, action, as_json)?,
         Commands::Gcal { action } => match action {
             GcalCommands::List { days } => {
                 let query = qs(&[("days", Some(days.to_string()))]);
@@ -3959,6 +3972,761 @@ fn run_crm_remote(
                     let n = v.get("deal_contacts").and_then(|a| a.as_array()).map_or(0, |a| a.len());
                     println!("Unlinked {} from {} ({} remaining)", contact_id, deal_id, n);
                 }
+            }
+        },
+    }
+    Ok(())
+}
+
+// ============================================================================
+// E14 — Finance & Ledger CLI
+// ============================================================================
+
+#[derive(Debug, Subcommand)]
+enum FinCommands {
+    /// Manage accounting books
+    Book {
+        #[command(subcommand)]
+        action: FinBookCommands,
+    },
+    /// Journal vouchers (verifikat)
+    Voucher {
+        #[command(subcommand)]
+        action: FinVoucherCommands,
+    },
+    /// Log & list consulting hours
+    Time {
+        #[command(subcommand)]
+        action: FinTimeCommands,
+    },
+    /// Invoices (Cool Company / suppliers)
+    Invoice {
+        #[command(subcommand)]
+        action: FinInvoiceCommands,
+    },
+    /// Trial balance, P&L, Balance Sheet & SKV 4700 VAT report
+    Report {
+        book_id: String,
+        #[arg(long)]
+        fy: Option<String>,
+        #[arg(long)]
+        include_drafts: bool,
+    },
+    /// Household rolling 25->24 grocery & receipt budget summary
+    Budget { book_id: String },
+    /// Consulting & Cool Company unbilled / invoiced summary
+    Consulting { book_id: String },
+    /// Export or import Swedish SIE 4E/4I accounting files
+    Sie {
+        #[command(subcommand)]
+        action: FinSieCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FinBookCommands {
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    Create {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value = "ab")]
+        entity_type: String,
+        #[arg(long, default_value = "bas2026")]
+        chart: String,
+        #[arg(long, default_value = "SEK")]
+        currency: String,
+        #[arg(long, default_value = "")]
+        org_number: String,
+        #[arg(long)]
+        year: Option<i32>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FinVoucherCommands {
+    List {
+        book_id: String,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Add {
+        book_id: String,
+        #[arg(long)]
+        date: String,
+        #[arg(long)]
+        desc: String,
+        #[arg(long)]
+        debit_account: String,
+        #[arg(long)]
+        credit_account: String,
+        /// Amount in major units (e.g. 125.50 SEK)
+        #[arg(long)]
+        amount: f64,
+        #[arg(long, default_value = "A")]
+        series: String,
+        #[arg(long)]
+        post: bool,
+    },
+    Post { voucher_id: String },
+    Reverse {
+        voucher_id: String,
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FinTimeCommands {
+    List {
+        book_id: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    Log {
+        book_id: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        contract: Option<String>,
+        #[arg(long)]
+        date: String,
+        #[arg(long)]
+        hours: f64,
+        #[arg(long, default_value_t = 850.0)]
+        rate: f64,
+        #[arg(long)]
+        desc: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FinInvoiceCommands {
+    List {
+        book_id: String,
+        #[arg(long)]
+        direction: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    Add {
+        book_id: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        counterparty: String,
+        #[arg(long)]
+        date: String,
+        #[arg(long)]
+        net: f64,
+        #[arg(long, default_value_t = 0.0)]
+        vat: f64,
+        #[arg(long, default_value = "cool_company")]
+        channel: String,
+        #[arg(long, default_value = "")]
+        number: String,
+        #[arg(long, default_value = "sent")]
+        status: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FinSieCommands {
+    Export {
+        book_id: String,
+        #[arg(long)]
+        fy: Option<String>,
+        #[arg(long)]
+        include_drafts: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    Import {
+        book_id: String,
+        path: PathBuf,
+        #[arg(long)]
+        auto_post: bool,
+    },
+}
+
+fn fmt_minor(minor: i64, cur: &str) -> String {
+    let sign = if minor < 0 { "-" } else { "" };
+    let abs = minor.unsigned_abs();
+    format!("{sign}{}.{:02} {cur}", abs / 100, abs % 100)
+}
+
+fn print_fin_report(rep: &FinancialReport) {
+    println!(
+        "=== {} ({}) [{}] ===",
+        rep.book_name, rep.fiscal_year_label, rep.currency
+    );
+    println!(
+        "Tillgångar: {} | Skulder: {} | Eget kapital: {}",
+        fmt_minor(rep.total_assets_minor, &rep.currency),
+        fmt_minor(rep.total_liabilities_minor, &rep.currency),
+        fmt_minor(rep.total_equity_minor, &rep.currency)
+    );
+    println!(
+        "Intäkter: {} | Kostnader: {} | Resultat: {}",
+        fmt_minor(rep.total_revenue_minor, &rep.currency),
+        fmt_minor(rep.total_expenses_minor, &rep.currency),
+        fmt_minor(rep.net_result_minor, &rep.currency)
+    );
+    for r in &rep.rows {
+        println!(
+            "  {:5} {:42} IB={:>12}  Net={:>12}  UB={:>12}",
+            r.code,
+            r.name.chars().take(42).collect::<String>(),
+            fmt_minor(r.opening_minor, ""),
+            fmt_minor(r.period_net_minor, ""),
+            fmt_minor(r.closing_minor, "")
+        );
+    }
+}
+
+fn run_fin_local(db: &Database, actor: &koherent::models::Actor, action: FinCommands, as_json: bool) -> Result<()> {
+    match action {
+        FinCommands::Book { action } => match action {
+            FinBookCommands::List { org } => {
+                let books = db.fin_list_books(actor, org.as_deref())?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&books)?);
+                } else {
+                    for b in &books {
+                        println!(
+                            "{:24} {:15} {:10} {:8} {} ver={} omatch={}",
+                            b.id, b.org_id, b.entity_type, b.chart_standard, b.currency, b.voucher_count, b.unmatched_tx_count
+                        );
+                    }
+                }
+            }
+            FinBookCommands::Create {
+                org, name, id, entity_type, chart, currency, org_number, year,
+            } => {
+                let b = db.fin_create_book(
+                    actor,
+                    NewFinBook {
+                        id,
+                        org_id: org,
+                        name,
+                        entity_type,
+                        org_number,
+                        chart_standard: chart,
+                        currency,
+                        initial_fiscal_year: year,
+                        ..Default::default()
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&b)?);
+                } else {
+                    println!("Created book {} ({}, {})", b.id, b.name, b.chart_standard);
+                }
+            }
+        },
+        FinCommands::Voucher { action } => match action {
+            FinVoucherCommands::List { book_id, status, limit } => {
+                let vs = db.fin_list_vouchers(actor, &book_id, None, status.as_deref(), limit)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&vs)?);
+                } else {
+                    for v in &vs {
+                        let tag = v
+                            .voucher_number
+                            .map(|n| format!("{}{}", v.series, n))
+                            .unwrap_or_else(|| "DRAFT".to_string());
+                        println!(
+                            "{:18} {:7} {} {:>12}  {}",
+                            v.id, tag, v.voucher_date, fmt_minor(v.total_debit_minor, ""), v.description
+                        );
+                    }
+                }
+            }
+            FinVoucherCommands::Add {
+                book_id, date, desc, debit_account, credit_account, amount, series, post,
+            } => {
+                let minor = (amount * 100.0).round() as i64;
+                let v = db.fin_create_voucher(
+                    actor,
+                    NewFinVoucher {
+                        book_id,
+                        series,
+                        voucher_date: date,
+                        description: desc,
+                        auto_post: post,
+                        lines: vec![
+                            NewFinVoucherLine {
+                                account_code: debit_account,
+                                debit_minor: minor,
+                                ..Default::default()
+                            },
+                            NewFinVoucherLine {
+                                account_code: credit_account,
+                                credit_minor: minor,
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    println!("Voucher {} [{}] ({})", v.id, v.status, v.description);
+                }
+            }
+            FinVoucherCommands::Post { voucher_id } => {
+                let v = db.fin_post_voucher(actor, &voucher_id)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    println!("Posted {} as {}{}", v.id, v.series, v.voucher_number.unwrap_or(0));
+                }
+            }
+            FinVoucherCommands::Reverse { voucher_id, date, reason } => {
+                let v = db.fin_reverse_voucher(actor, &voucher_id, date.as_deref(), reason.as_deref())?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    println!("Reversed {} -> {}{} ({})", voucher_id, v.series, v.voucher_number.unwrap_or(0), v.id);
+                }
+            }
+        },
+        FinCommands::Time { action } => match action {
+            FinTimeCommands::List { book_id, org, status } => {
+                let entries = db.fin_list_time_entries(actor, &book_id, org.as_deref(), status.as_deref())?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else {
+                    for t in &entries {
+                        println!(
+                            "{} {:12} {:5.2}h {:>10} [{}] {}",
+                            t.work_date, t.org_id, t.hours, fmt_minor(t.amount_minor, "SEK"), t.status, t.description
+                        );
+                    }
+                }
+            }
+            FinTimeCommands::Log { book_id, org, project, contract, date, hours, rate, desc } => {
+                let t = db.fin_log_time(
+                    actor,
+                    NewFinTimeEntry {
+                        book_id,
+                        org_id: org,
+                        project_id: project,
+                        contract_id: contract,
+                        work_date: date,
+                        hours,
+                        hourly_rate_minor: (rate * 100.0).round() as i64,
+                        billable: true,
+                        description: desc,
+                        ..Default::default()
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&t)?);
+                } else {
+                    println!("Logged {} ({:.2}h = {})", t.id, t.hours, fmt_minor(t.amount_minor, "SEK"));
+                }
+            }
+        },
+        FinCommands::Invoice { action } => match action {
+            FinInvoiceCommands::List { book_id, direction, status } => {
+                let invs = db.fin_list_invoices(actor, &book_id, direction.as_deref(), status.as_deref())?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&invs)?);
+                } else {
+                    for i in &invs {
+                        println!(
+                            "{} {:12} {:20} {:>12} [{}] ({})",
+                            i.issue_date, i.invoice_number, i.counterparty_name, fmt_minor(i.net_minor, &i.currency), i.status, i.channel
+                        );
+                    }
+                }
+            }
+            FinInvoiceCommands::Add { book_id, org, counterparty, date, net, vat, channel, number, status } => {
+                let inv = db.fin_create_invoice(
+                    actor,
+                    NewFinInvoice {
+                        book_id,
+                        org_id: org,
+                        counterparty_name: counterparty,
+                        issue_date: date,
+                        net_minor: (net * 100.0).round() as i64,
+                        vat_minor: (vat * 100.0).round() as i64,
+                        channel,
+                        invoice_number: number,
+                        status,
+                        ..Default::default()
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&inv)?);
+                } else {
+                    println!("Invoice {} ({}, {})", inv.id, inv.counterparty_name, fmt_minor(inv.net_minor, &inv.currency));
+                }
+            }
+        },
+        FinCommands::Report { book_id, fy, include_drafts } => {
+            let rep = db.fin_report(actor, &book_id, fy.as_deref(), include_drafts)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                print_fin_report(&rep);
+            }
+        }
+        FinCommands::Budget { book_id } => {
+            let rep = db.fin_household_budget_report(actor, &book_id)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "=== Familjebudget ({} -> {}, mål {}) ===",
+                    rep.budget_cycle_day,
+                    rep.budget_cycle_day - 1,
+                    fmt_minor(rep.monthly_budget_minor, "SEK")
+                );
+                for p in &rep.periods {
+                    println!(
+                        "  {}  courses={:>12}  kvar={:>12}  övrigt={:>10}  ({} kvitton)",
+                        p.budget_period,
+                        fmt_minor(p.grocery_total_minor, "kr"),
+                        fmt_minor(p.remaining_minor, "kr"),
+                        fmt_minor(p.non_grocery_total_minor, "kr"),
+                        p.receipt_count
+                    );
+                }
+            }
+        }
+        FinCommands::Consulting { book_id } => {
+            let s = db.fin_consulting_summary(actor, &book_id)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                println!(
+                    "Ofakturerat: {:.2}h ({}) | Fakturerat: {} | Betalt: {} | Utestående: {}",
+                    s.total_unbilled_hours,
+                    fmt_minor(s.total_unbilled_minor, "SEK"),
+                    fmt_minor(s.total_invoiced_net_minor, "SEK"),
+                    fmt_minor(s.total_paid_net_minor, "SEK"),
+                    fmt_minor(s.total_outstanding_net_minor, "SEK"),
+                );
+            }
+        }
+        FinCommands::Sie { action } => match action {
+            FinSieCommands::Export { book_id, fy, include_drafts, out } => {
+                let bytes = db.fin_export_sie4e_pc8(actor, &book_id, fy.as_deref(), include_drafts)?;
+                if let Some(p) = out {
+                    std::fs::write(&p, &bytes)?;
+                    println!("Wrote {} bytes SIE 4E (PC8) to {}", bytes.len(), p.display());
+                } else {
+                    let utf8 = db.fin_export_sie4e_utf8(actor, &book_id, fy.as_deref(), include_drafts)?;
+                    print!("{utf8}");
+                }
+            }
+            FinSieCommands::Import { book_id, path, auto_post } => {
+                let raw = std::fs::read(&path)?;
+                let res = db.fin_import_sie4(actor, &book_id, &raw, auto_post)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Imported SIE 4: {} accounts, {} IB, {} vouchers",
+                        res.accounts_upserted, res.opening_balances_set, res.vouchers_imported
+                    );
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn run_fin_remote(
+    cfg: &koherent::client::RemoteConfig,
+    action: FinCommands,
+    as_json: bool,
+) -> Result<()> {
+    use koherent::client::{field, seg};
+    use serde_json::json;
+
+    match action {
+        FinCommands::Book { action } => match action {
+            FinBookCommands::List { org } => {
+                let v = cfg.get_query(
+                    "/api/v1/finance/books",
+                    &[("org_id", org.unwrap_or_default())],
+                )?;
+                let books: Vec<FinBook> = field(&v, "books")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&books)?);
+                } else {
+                    for b in &books {
+                        println!(
+                            "{:24} {:15} {:10} {:8} {} ver={} omatch={}",
+                            b.id, b.org_id, b.entity_type, b.chart_standard, b.currency, b.voucher_count, b.unmatched_tx_count
+                        );
+                    }
+                }
+            }
+            FinBookCommands::Create {
+                org, name, id, entity_type, chart, currency, org_number, year,
+            } => {
+                let body = serde_json::to_value(NewFinBook {
+                    id,
+                    org_id: org,
+                    name,
+                    entity_type,
+                    org_number,
+                    chart_standard: chart,
+                    currency,
+                    initial_fiscal_year: year,
+                    ..Default::default()
+                })?;
+                let v = cfg.post("/api/v1/finance/books", &body)?;
+                let b: FinBook = field(&v, "book")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&b)?);
+                } else {
+                    println!("Created book {} ({})", b.id, b.name);
+                }
+            }
+        },
+        FinCommands::Voucher { action } => match action {
+            FinVoucherCommands::List { book_id, status, limit } => {
+                let v = cfg.get_query(
+                    &format!("/api/v1/finance/books/{}/vouchers", seg(&book_id)),
+                    &[
+                        ("status", status.unwrap_or_default()),
+                        ("limit", limit.to_string()),
+                    ],
+                )?;
+                let vs: Vec<FinVoucher> = field(&v, "vouchers")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&vs)?);
+                } else {
+                    for x in &vs {
+                        let tag = x
+                            .voucher_number
+                            .map(|n| format!("{}{}", x.series, n))
+                            .unwrap_or_else(|| "DRAFT".to_string());
+                        println!(
+                            "{:18} {:7} {} {:>12}  {}",
+                            x.id, tag, x.voucher_date, fmt_minor(x.total_debit_minor, ""), x.description
+                        );
+                    }
+                }
+            }
+            FinVoucherCommands::Add {
+                book_id, date, desc, debit_account, credit_account, amount, series, post,
+            } => {
+                let minor = (amount * 100.0).round() as i64;
+                let body = serde_json::to_value(NewFinVoucher {
+                    book_id: book_id.clone(),
+                    series,
+                    voucher_date: date,
+                    description: desc,
+                    auto_post: post,
+                    lines: vec![
+                        NewFinVoucherLine {
+                            account_code: debit_account,
+                            debit_minor: minor,
+                            ..Default::default()
+                        },
+                        NewFinVoucherLine {
+                            account_code: credit_account,
+                            credit_minor: minor,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                })?;
+                let v = cfg.post(&format!("/api/v1/finance/books/{}/vouchers", seg(&book_id)), &body)?;
+                let vch: FinVoucher = field(&v, "voucher")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&vch)?);
+                } else {
+                    println!("Voucher {} [{}]", vch.id, vch.status);
+                }
+            }
+            FinVoucherCommands::Post { voucher_id } => {
+                let v = cfg.post(&format!("/api/v1/finance/vouchers/{}/post", seg(&voucher_id)), &json!({}))?;
+                let vch: FinVoucher = field(&v, "voucher")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&vch)?);
+                } else {
+                    println!("Posted {} as {}{}", vch.id, vch.series, vch.voucher_number.unwrap_or(0));
+                }
+            }
+            FinVoucherCommands::Reverse { voucher_id, date, reason } => {
+                let v = cfg.post(
+                    &format!("/api/v1/finance/vouchers/{}/reverse", seg(&voucher_id)),
+                    &json!({ "reversal_date": date, "reason": reason }),
+                )?;
+                let vch: FinVoucher = field(&v, "voucher")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&vch)?);
+                } else {
+                    println!("Reversed {} -> {}", voucher_id, vch.id);
+                }
+            }
+        },
+        FinCommands::Time { action } => match action {
+            FinTimeCommands::List { book_id, org, status } => {
+                let v = cfg.get_query(
+                    &format!("/api/v1/finance/books/{}/time-entries", seg(&book_id)),
+                    &[
+                        ("org_id", org.unwrap_or_default()),
+                        ("status", status.unwrap_or_default()),
+                    ],
+                )?;
+                let entries: Vec<FinTimeEntry> = field(&v, "entries")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else {
+                    for t in &entries {
+                        println!("{} {:12} {:5.2}h [{}] {}", t.work_date, t.org_id, t.hours, t.status, t.description);
+                    }
+                }
+            }
+            FinTimeCommands::Log { book_id, org, project, contract, date, hours, rate, desc } => {
+                let body = serde_json::to_value(NewFinTimeEntry {
+                    book_id: book_id.clone(),
+                    org_id: org,
+                    project_id: project,
+                    contract_id: contract,
+                    work_date: date,
+                    hours,
+                    hourly_rate_minor: (rate * 100.0).round() as i64,
+                    billable: true,
+                    description: desc,
+                    ..Default::default()
+                })?;
+                let v = cfg.post(&format!("/api/v1/finance/books/{}/time-entries", seg(&book_id)), &body)?;
+                let t: FinTimeEntry = field(&v, "entry")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&t)?);
+                } else {
+                    println!("Logged {} ({:.2}h)", t.id, t.hours);
+                }
+            }
+        },
+        FinCommands::Invoice { action } => match action {
+            FinInvoiceCommands::List { book_id, direction, status } => {
+                let v = cfg.get_query(
+                    &format!("/api/v1/finance/books/{}/invoices", seg(&book_id)),
+                    &[
+                        ("direction", direction.unwrap_or_default()),
+                        ("status", status.unwrap_or_default()),
+                    ],
+                )?;
+                let invs: Vec<FinInvoice> = field(&v, "invoices")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&invs)?);
+                } else {
+                    for i in &invs {
+                        println!("{} {:12} {:20} {:>12} [{}]", i.issue_date, i.invoice_number, i.counterparty_name, fmt_minor(i.net_minor, &i.currency), i.status);
+                    }
+                }
+            }
+            FinInvoiceCommands::Add { book_id, org, counterparty, date, net, vat, channel, number, status } => {
+                let body = serde_json::to_value(NewFinInvoice {
+                    book_id: book_id.clone(),
+                    org_id: org,
+                    counterparty_name: counterparty,
+                    issue_date: date,
+                    net_minor: (net * 100.0).round() as i64,
+                    vat_minor: (vat * 100.0).round() as i64,
+                    channel,
+                    invoice_number: number,
+                    status,
+                    ..Default::default()
+                })?;
+                let v = cfg.post(&format!("/api/v1/finance/books/{}/invoices", seg(&book_id)), &body)?;
+                let inv: FinInvoice = field(&v, "invoice")?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&inv)?);
+                } else {
+                    println!("Invoice {} ({})", inv.id, inv.counterparty_name);
+                }
+            }
+        },
+        FinCommands::Report { book_id, fy, include_drafts } => {
+            let v = cfg.get_query(
+                &format!("/api/v1/finance/books/{}/report", seg(&book_id)),
+                &[
+                    ("fiscal_year_id", fy.unwrap_or_default()),
+                    ("include_drafts", include_drafts.to_string()),
+                ],
+            )?;
+            let rep: FinancialReport = field(&v, "report")?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                print_fin_report(&rep);
+            }
+        }
+        FinCommands::Budget { book_id } => {
+            let v = cfg.get(&format!("/api/v1/finance/books/{}/household-budget", seg(&book_id)))?;
+            let rep: HouseholdBudgetReport = field(&v, "report")?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                for p in &rep.periods {
+                    println!("  {}  courses={}  kvar={}", p.budget_period, fmt_minor(p.grocery_total_minor, "kr"), fmt_minor(p.remaining_minor, "kr"));
+                }
+            }
+        }
+        FinCommands::Consulting { book_id } => {
+            let v = cfg.get(&format!("/api/v1/finance/books/{}/consulting-summary", seg(&book_id)))?;
+            let s: ConsultingSummary = field(&v, "summary")?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                println!("Ofakturerat: {:.2}h ({}) | Fakturerat: {}", s.total_unbilled_hours, fmt_minor(s.total_unbilled_minor, "SEK"), fmt_minor(s.total_invoiced_net_minor, "SEK"));
+            }
+        }
+        FinCommands::Sie { action } => match action {
+            FinSieCommands::Export { book_id, fy, include_drafts, out } => {
+                let mut path = format!(
+                    "/api/v1/finance/books/{}/sie4e?include_drafts={}",
+                    seg(&book_id),
+                    include_drafts
+                );
+                if let Some(f) = fy {
+                    path.push_str(&format!("&fiscal_year_id={}", seg(&f)));
+                }
+                let resp = cfg.request("GET", &path, None)?;
+                if resp.status >= 400 {
+                    anyhow::bail!("SIE export failed (HTTP {})", resp.status);
+                }
+                if let Some(p) = out {
+                    std::fs::write(&p, &resp.body)?;
+                    println!("Wrote {} bytes SIE 4E to {}", resp.body.len(), p.display());
+                } else {
+                    print!("{}", koherent::sie::decode_sie_bytes(&resp.body));
+                }
+            }
+            FinSieCommands::Import { book_id, path, auto_post } => {
+                let raw = std::fs::read(&path)?;
+                let sie_text = koherent::sie::decode_sie_bytes(&raw);
+                let v = cfg.post(
+                    &format!("/api/v1/finance/books/{}/sie4-import", seg(&book_id)),
+                    &json!({ "sie_text": sie_text, "auto_post": auto_post }),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
             }
         },
     }

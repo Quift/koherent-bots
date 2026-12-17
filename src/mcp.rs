@@ -340,6 +340,127 @@ pub fn handle_mcp_request(
                             },
                             "required": ["deal_id", "kind", "title", "path"]
                         }
+                    },
+                    {
+                        "name": "koherent_fin_books",
+                        "description": "List accounting & finance books visible to the actor (household, AB, consulting, Delaware Inc, Publierai).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "org_id": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "koherent_fin_vouchers",
+                        "description": "List journal vouchers (verifikat) for a finance book.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "book_id": { "type": "string" },
+                                "status": { "type": "string", "enum": ["draft", "posted"] },
+                                "limit": { "type": "integer" }
+                            },
+                            "required": ["book_id"]
+                        }
+                    },
+                    {
+                        "name": "koherent_fin_create_voucher",
+                        "description": "Create a double-entry voucher (draft by default for human approval; sums of debit_minor and credit_minor in minor units/ören must match to post).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "book_id": { "type": "string" },
+                                "voucher_date": { "type": "string" },
+                                "description": { "type": "string" },
+                                "counterparty": { "type": "string" },
+                                "series": { "type": "string" },
+                                "auto_post": { "type": "boolean" },
+                                "lines": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "account_code": { "type": "string" },
+                                            "debit_minor": { "type": "integer" },
+                                            "credit_minor": { "type": "integer" },
+                                            "memo": { "type": "string" }
+                                        },
+                                        "required": ["account_code"]
+                                    }
+                                }
+                            },
+                            "required": ["book_id", "voucher_date", "description", "lines"]
+                        }
+                    },
+                    {
+                        "name": "koherent_fin_bank_tx",
+                        "description": "List bank transactions for a finance book (filterable by status: unmatched, draft_matched, reconciled).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "book_id": { "type": "string" },
+                                "status": { "type": "string" },
+                                "limit": { "type": "integer" }
+                            },
+                            "required": ["book_id"]
+                        }
+                    },
+                    {
+                        "name": "koherent_fin_log_time",
+                        "description": "Log billable consulting hours linked to a project, case, contract, or CRM deal.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "book_id": { "type": "string" },
+                                "org_id": { "type": "string" },
+                                "project_id": { "type": "string" },
+                                "case_id": { "type": "string" },
+                                "contract_id": { "type": "string" },
+                                "work_date": { "type": "string" },
+                                "hours": { "type": "number" },
+                                "hourly_rate_minor": { "type": "integer" },
+                                "description": { "type": "string" }
+                            },
+                            "required": ["book_id", "work_date", "hours", "description"]
+                        }
+                    },
+                    {
+                        "name": "koherent_fin_invoices",
+                        "description": "List invoices (Cool Company outgoing or incoming supplier bills) and consulting unbilled summary for a book.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "book_id": { "type": "string" },
+                                "direction": { "type": "string", "enum": ["outgoing", "incoming"] },
+                                "status": { "type": "string" }
+                            },
+                            "required": ["book_id"]
+                        }
+                    },
+                    {
+                        "name": "koherent_fin_report",
+                        "description": "Generate Trial Balance, P&L, Balance Sheet, and SKV 4700 VAT report for a book.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "book_id": { "type": "string" },
+                                "fiscal_year_id": { "type": "string" },
+                                "include_drafts": { "type": "boolean" }
+                            },
+                            "required": ["book_id"]
+                        }
+                    },
+                    {
+                        "name": "koherent_fin_household_budget",
+                        "description": "Get family rolling 25->24 grocery & household budget summary by period, store, and category.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "book_id": { "type": "string" }
+                            },
+                            "required": ["book_id"]
+                        }
                     }
                 ]
             }),
@@ -690,6 +811,73 @@ fn dispatch_tool_call(
                 .ok_or_else(|| anyhow::anyhow!("path required"))?;
             let deal = db.crm_attach_artifact(actor, did, kind, title, path)?;
             Ok(serde_json::json!({ "deal": deal }))
+        }
+        "koherent_fin_books" => {
+            let org_id = args.get("org_id").and_then(|v| v.as_str());
+            let books = db.fin_list_books(actor, org_id)?;
+            Ok(serde_json::json!({ "books": books }))
+        }
+        "koherent_fin_vouchers" => {
+            let book_id = args
+                .get("book_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("book_id required"))?;
+            let status = args.get("status").and_then(|v| v.as_str());
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let vouchers = db.fin_list_vouchers(actor, book_id, None, status, limit)?;
+            Ok(serde_json::json!({ "vouchers": vouchers }))
+        }
+        "koherent_fin_create_voucher" => {
+            let req: crate::finance::NewFinVoucher = serde_json::from_value(args.clone())?;
+            let voucher = db.fin_create_voucher(actor, req)?;
+            Ok(serde_json::json!({ "voucher": voucher }))
+        }
+        "koherent_fin_bank_tx" => {
+            let book_id = args
+                .get("book_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("book_id required"))?;
+            let status = args.get("status").and_then(|v| v.as_str());
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let txs = db.fin_list_bank_transactions(actor, book_id, status, None, limit)?;
+            Ok(serde_json::json!({ "transactions": txs }))
+        }
+        "koherent_fin_log_time" => {
+            let req: crate::finance::NewFinTimeEntry = serde_json::from_value(args.clone())?;
+            let entry = db.fin_log_time(actor, req)?;
+            Ok(serde_json::json!({ "entry": entry }))
+        }
+        "koherent_fin_invoices" => {
+            let book_id = args
+                .get("book_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("book_id required"))?;
+            let direction = args.get("direction").and_then(|v| v.as_str());
+            let status = args.get("status").and_then(|v| v.as_str());
+            let invoices = db.fin_list_invoices(actor, book_id, direction, status)?;
+            let summary = db.fin_consulting_summary(actor, book_id)?;
+            Ok(serde_json::json!({ "invoices": invoices, "consulting_summary": summary }))
+        }
+        "koherent_fin_report" => {
+            let book_id = args
+                .get("book_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("book_id required"))?;
+            let fy = args.get("fiscal_year_id").and_then(|v| v.as_str());
+            let include_drafts = args
+                .get("include_drafts")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let report = db.fin_report(actor, book_id, fy, include_drafts)?;
+            Ok(serde_json::json!({ "report": report }))
+        }
+        "koherent_fin_household_budget" => {
+            let book_id = args
+                .get("book_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("book_id required"))?;
+            let report = db.fin_household_budget_report(actor, book_id)?;
+            Ok(serde_json::json!({ "report": report }))
         }
         other => anyhow::bail!("unknown tool '{other}'"),
     }

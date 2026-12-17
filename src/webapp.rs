@@ -394,6 +394,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       <button id="tabCases" class="active" onclick="switchTab('cases')">Active Cases</button>
       <button id="tabHermes" onclick="switchTab('hermes')">Hermes Queue</button>
       <button id="tabCrm" onclick="switchTab('crm')">AI Sales &amp; CRM Pipes</button>
+      <button id="tabFin" onclick="switchTab('fin')">Ekonomi &amp; Bokf&ouml;ring</button>
       <button id="tabProjects" onclick="switchTab('projects')">Projects &amp; NAS Tiering</button>
       <button id="tabDocs" onclick="switchTab('docs')">OODA Document Manifest</button>
     </div>
@@ -511,6 +512,64 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       <h2>OODA Document Manifest (BLAKE3 Tracked)</h2>
       <div id="docsList"></div>
     </section>
+
+    <section id="panelFin" class="card hidden">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h2 style="margin:0;">Ekonomi, Bokf&ouml;ring &amp; Fakturering (E14)</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button onclick="toggleFinModal('newBook')">+ Ny Bok</button>
+          <button onclick="downloadSie4e()">Ladda ner SIE 4E (.se)</button>
+        </div>
+      </div>
+
+      <div class="crm-toolbar" style="margin-bottom:10px;">
+        <select id="finBookSelect" onchange="selectFinBook(this.value)"></select>
+        <span id="finBookMeta" class="pill"></span>
+        <label style="font-size:12px;display:flex;align-items:center;gap:4px;">
+          <input id="finIncludeDrafts" type="checkbox" checked onchange="loadFinBook(state.finBookId)"> Inkludera utkast i rapport
+        </label>
+      </div>
+
+      <div class="tabs" style="margin-bottom:12px;">
+        <button id="finSubOverview" class="active" onclick="switchFinSub('overview')">&Ouml;versikt &amp; Rapporter</button>
+        <button id="finSubVouchers" onclick="switchFinSub('vouchers')">Verifikat</button>
+        <button id="finSubBank" onclick="switchFinSub('bank')">Bankavst&auml;mning</button>
+        <button id="finSubConsulting" onclick="switchFinSub('consulting')">Tid &amp; Cool Company</button>
+        <button id="finSubBudget" onclick="switchFinSub('budget')">Familjens Mat &amp; Budget</button>
+      </div>
+
+      <div id="finModalNewBook" class="card hidden" style="margin-bottom:12px;border-color:var(--accent);">
+        <h3 style="margin-top:0;">Skapa ny bokf&ouml;ringsbok</h3>
+        <form onsubmit="submitNewFinBook(event)" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;">
+          <input id="finNewBookName" placeholder="Namn (t.ex. Publierai AB)" required>
+          <select id="finNewBookOrg"></select>
+          <select id="finNewBookType">
+            <option value="ab">Aktiebolag (AB)</option>
+            <option value="ef">Enskild firma</option>
+            <option value="inc">US Inc / Delaware</option>
+            <option value="consulting">Konsult / Cool Company</option>
+            <option value="household">Hush&aring;ll / Familj</option>
+            <option value="personal">Privat</option>
+          </select>
+          <select id="finNewBookChart">
+            <option value="bas2026">BAS 2026 (Sverige)</option>
+            <option value="us_gaap">US GAAP (Delaware)</option>
+            <option value="household">Hush&aring;llskontoplan</option>
+            <option value="consulting">Konsultkontoplan</option>
+          </select>
+          <input id="finNewBookOrgNr" placeholder="Org.nr / EIN (valfritt)">
+          <input id="finNewBookCur" value="SEK" placeholder="Valuta (SEK/USD/EUR)">
+          <button type="submit" class="primary">Skapa bok</button>
+          <button type="button" onclick="toggleFinModal(null)">Avbryt</button>
+        </form>
+      </div>
+
+      <div id="finViewOverview"></div>
+      <div id="finViewVouchers" class="hidden"></div>
+      <div id="finViewBank" class="hidden"></div>
+      <div id="finViewConsulting" class="hidden"></div>
+      <div id="finViewBudget" class="hidden"></div>
+    </section>
   </main>
 
   <script>
@@ -521,6 +580,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     let state = {
       me: null, summary: null, cases: [], projects: [], docs: [], orgs: [],
       crmPipes: [], crmPipeId: null, crmBoard: null, crmBoardTagSet: new Set(), crmAccounts: [], crmSelected: new Set(), crmDealDetail: null,
+      finBooks: [], finBookId: null, finSub: "overview", finAccounts: [], finVouchers: [], finBankTxs: [], finReport: null, finBudget: null, finTime: [], finInvoices: [], finConsulting: null,
       tab: "cases", sse: null
     };
 
@@ -575,13 +635,14 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     }
 
     async function refreshAll() {
-      const [summary, casesRes, projRes, docsRes, orgsRes, pipesRes] = await Promise.all([
+      const [summary, casesRes, projRes, docsRes, orgsRes, pipesRes, finBooksRes] = await Promise.all([
         api("/api/v1/summary"),
         api("/api/v1/cases"),
         api("/api/v1/projects"),
         api("/api/v1/documents"),
         api("/api/v1/orgs"),
-        api("/api/v1/crm/pipelines")
+        api("/api/v1/crm/pipelines"),
+        api("/api/v1/finance/books").catch(() => ({ books: [] }))
       ]);
       state.summary = summary;
       state.cases = casesRes.cases || [];
@@ -589,11 +650,18 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       state.docs = docsRes.documents || [];
       state.orgs = orgsRes.orgs || [];
       state.crmPipes = pipesRes.pipelines || [];
+      state.finBooks = finBooksRes.books || [];
       if (!state.crmPipeId && state.crmPipes.length > 0) {
         state.crmPipeId = state.crmPipes[0].id;
       }
+      if (!state.finBookId && state.finBooks.length > 0) {
+        state.finBookId = state.finBooks[0].id;
+      }
       if (state.tab === "crm" && state.crmPipeId) {
         await loadCrmBoard(state.crmPipeId);
+      }
+      if (state.tab === "fin" && state.finBookId) {
+        await loadFinBook(state.finBookId);
       }
       render();
     }
@@ -741,18 +809,23 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
     function switchTab(tab) {
       state.tab = tab;
-      ["Cases", "Hermes", "Crm", "Projects", "Docs"].forEach(n => {
+      ["Cases", "Hermes", "Crm", "Fin", "Projects", "Docs"].forEach(n => {
         document.getElementById("tab" + n).classList.toggle("active", n.toLowerCase() === tab);
       });
-      document.getElementById("appView").classList.toggle("wide-main", tab === "crm");
+      document.getElementById("appView").classList.toggle("wide-main", tab === "crm" || tab === "fin");
       document.getElementById("panelCases").classList.toggle("hidden", !(tab === "cases" || tab === "hermes"));
       document.getElementById("panelCrm").classList.toggle("hidden", tab !== "crm");
+      document.getElementById("panelFin").classList.toggle("hidden", tab !== "fin");
       document.getElementById("panelProjects").classList.toggle("hidden", tab !== "projects");
       document.getElementById("panelDocs").classList.toggle("hidden", tab !== "docs");
       renderCases();
       if (tab === "crm") {
         renderCrmChrome();
         if (state.crmPipeId) loadCrmBoard(state.crmPipeId);
+      }
+      if (tab === "fin") {
+        renderFinChrome();
+        if (state.finBookId) loadFinBook(state.finBookId);
       }
     }
 
@@ -1307,6 +1380,373 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     async function triggerOodaScan() { await api("/api/v1/ooda/scan", { method: "POST" }); await refreshAll(); }
     async function offloadProject(id) { await api(`/api/v1/projects/${encodeURIComponent(id)}/offload`, { method: "POST", body: JSON.stringify({ dry_run: false }) }); await refreshAll(); }
     async function hydrateProject(id) { await api(`/api/v1/projects/${encodeURIComponent(id)}/hydrate`, { method: "POST" }); await refreshAll(); }
+
+    // ---- E14 Ledger & Finance UI ----
+    function fmtMoney(minor, cur = "SEK") {
+      const n = Number(minor || 0) / 100;
+      return n.toLocaleString("sv-SE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " " + cur;
+    }
+
+    function toggleFinModal(which) {
+      document.getElementById("finModalNewBook").classList.toggle("hidden", which !== "newBook");
+      if (which === "newBook") {
+        const sel = document.getElementById("finNewBookOrg");
+        sel.innerHTML = state.orgs.map(o => `<option value="${esc(o.id)}">${esc(o.name)} (${esc(o.id)})</option>`).join("");
+      }
+    }
+
+    function switchFinSub(sub) {
+      state.finSub = sub;
+      [["overview","Overview"],["vouchers","Vouchers"],["bank","Bank"],["consulting","Consulting"],["budget","Budget"]].forEach(([k, suf]) => {
+        document.getElementById("finSub" + suf).classList.toggle("active", k === sub);
+        document.getElementById("finView" + suf).classList.toggle("hidden", k !== sub);
+      });
+      renderFinPanels();
+    }
+
+    function renderFinChrome() {
+      const sel = document.getElementById("finBookSelect");
+      if (!state.finBooks.length) {
+        sel.innerHTML = `<option value="">Inga b&ouml;cker &auml;n</option>`;
+        document.getElementById("finBookMeta").textContent = "Skapa f&ouml;rsta boken";
+        return;
+      }
+      sel.innerHTML = state.finBooks.map(b =>
+        `<option value="${esc(b.id)}" ${b.id === state.finBookId ? "selected" : ""}>${esc(b.name)} [${esc(b.chart_standard)} &middot; ${esc(b.currency)}] (${b.voucher_count} ver, ${b.unmatched_tx_count} omatchade)</option>`
+      ).join("");
+      const cur = state.finBooks.find(b => b.id === state.finBookId);
+      if (cur) {
+        document.getElementById("finBookMeta").textContent = `${cur.org_id} · ${cur.entity_type}${cur.org_number ? " · " + cur.org_number : ""}`;
+      }
+    }
+
+    async function selectFinBook(bookId) {
+      state.finBookId = bookId;
+      renderFinChrome();
+      const book = state.finBooks.find(b => b.id === bookId);
+      if (book && book.entity_type === "household") state.finSub = "budget";
+      else if (book && book.entity_type === "consulting") state.finSub = "consulting";
+      else state.finSub = "overview";
+      await loadFinBook(bookId);
+      switchFinSub(state.finSub);
+    }
+
+    async function loadFinBook(bookId) {
+      if (!bookId) return;
+      const incDrafts = document.getElementById("finIncludeDrafts")?.checked ? "true" : "false";
+      const enc = encodeURIComponent(bookId);
+      const [accRes, vchRes, txRes, repRes, budRes, timeRes, invRes, conRes] = await Promise.all([
+        api(`/api/v1/finance/books/${enc}/accounts`).catch(() => ({ accounts: [] })),
+        api(`/api/v1/finance/books/${enc}/vouchers?limit=200`).catch(() => ({ vouchers: [] })),
+        api(`/api/v1/finance/books/${enc}/bank-transactions?limit=300`).catch(() => ({ transactions: [] })),
+        api(`/api/v1/finance/books/${enc}/report?include_drafts=${incDrafts}`).catch(() => ({ report: null })),
+        api(`/api/v1/finance/books/${enc}/household-budget`).catch(() => ({ report: null })),
+        api(`/api/v1/finance/books/${enc}/time-entries`).catch(() => ({ entries: [] })),
+        api(`/api/v1/finance/books/${enc}/invoices`).catch(() => ({ invoices: [] })),
+        api(`/api/v1/finance/books/${enc}/consulting-summary`).catch(() => ({ summary: null }))
+      ]);
+      state.finAccounts = accRes.accounts || [];
+      state.finVouchers = vchRes.vouchers || [];
+      state.finBankTxs = txRes.transactions || [];
+      state.finReport = repRes.report || null;
+      state.finBudget = budRes.report || null;
+      state.finTime = timeRes.entries || [];
+      state.finInvoices = invRes.invoices || [];
+      state.finConsulting = conRes.summary || null;
+      renderFinChrome();
+      renderFinPanels();
+    }
+
+    function renderFinPanels() {
+      const book = state.finBooks.find(b => b.id === state.finBookId);
+      const cur = book ? book.currency : "SEK";
+
+      // 1. Overview & Reports
+      const ov = document.getElementById("finViewOverview");
+      const r = state.finReport;
+      if (!r) {
+        ov.innerHTML = `<p style="color:var(--muted);">Inga bokf&ouml;rda poster eller r&auml;kenskaps&aring;r i vald bok &auml;n.</p>`;
+      } else {
+        const vat = r.vat;
+        ov.innerHTML = `
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:12px;">
+            <div class="card"><div style="font-size:11px;color:var(--muted);">Tillg&aring;ngar</div><strong>${esc(fmtMoney(r.total_assets_minor, cur))}</strong></div>
+            <div class="card"><div style="font-size:11px;color:var(--muted);">Skulder</div><strong>${esc(fmtMoney(r.total_liabilities_minor, cur))}</strong></div>
+            <div class="card"><div style="font-size:11px;color:var(--muted);">Eget kapital</div><strong>${esc(fmtMoney(r.total_equity_minor, cur))}</strong></div>
+            <div class="card"><div style="font-size:11px;color:var(--muted);">Int&auml;kter (${esc(r.fiscal_year_label)})</div><strong style="color:var(--ok);">${esc(fmtMoney(r.total_revenue_minor, cur))}</strong></div>
+            <div class="card"><div style="font-size:11px;color:var(--muted);">Kostnader</div><strong>${esc(fmtMoney(r.total_expenses_minor, cur))}</strong></div>
+            <div class="card"><div style="font-size:11px;color:var(--muted);">Resultat</div><strong style="color:${r.net_result_minor >= 0 ? 'var(--ok)' : 'var(--urgent)'};">${esc(fmtMoney(r.net_result_minor, cur))}</strong></div>
+          </div>
+          ${book && book.chart_standard === "bas2026" ? `
+          <div class="card" style="margin-bottom:12px;">
+            <strong>Momsrapport SKV 4700 (${esc(vat.from_date)} &rarr; ${esc(vat.to_date)})</strong>
+            <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:13px;margin-top:6px;">
+              <span>Ruta 05 F&ouml;rs&auml;ljning: <b>${esc(fmtMoney(vat.box05_sales_se_minor, cur))}</b></span>
+              <span>Ruta 10 Utg 25%: <b>${esc(fmtMoney(vat.box10_vat_out_25_minor, cur))}</b></span>
+              <span>Ruta 48 Ing moms: <b>${esc(fmtMoney(vat.box48_vat_in_minor, cur))}</b></span>
+              <span>Ruta 49 Att betala: <b>${esc(fmtMoney(vat.box49_vat_to_pay_minor, cur))}</b></span>
+            </div>
+          </div>` : ""}
+          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="text-align:left;border-bottom:1px solid var(--border);">
+              <th>Konto</th><th>Namn</th><th>Klass</th><th style="text-align:right;">IB</th><th style="text-align:right;">Period netto</th><th style="text-align:right;">UB</th>
+            </tr></thead>
+            <tbody>
+              ${r.rows.map(row => `<tr style="border-bottom:1px solid var(--border);">
+                <td><code>${esc(row.code)}</code></td>
+                <td>${esc(row.name)}</td>
+                <td><span class="pill">${esc(row.account_class)}</span></td>
+                <td style="text-align:right;">${esc(fmtMoney(row.opening_minor, cur))}</td>
+                <td style="text-align:right;">${esc(fmtMoney(row.period_net_minor, cur))}</td>
+                <td style="text-align:right;"><strong>${esc(fmtMoney(row.closing_minor, cur))}</strong></td>
+              </tr>`).join("")}
+            </tbody>
+          </table>`;
+      }
+
+      // 2. Vouchers
+      const vv = document.getElementById("finViewVouchers");
+      const accOpts = state.finAccounts.map(a => `<option value="${esc(a.code)}">${esc(a.code)} ${esc(a.name)}</option>`).join("");
+      vv.innerHTML = `
+        <form onsubmit="submitQuickVoucher(event)" class="card" style="margin-bottom:12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;align-items:end;">
+          <input id="fvDate" type="date" value="${new Date().toISOString().slice(0,10)}" required>
+          <input id="fvDesc" placeholder="Beskrivning (t.ex. SEB bankavgift)" required>
+          <select id="fvDebAcc">${accOpts}</select>
+          <select id="fvCredAcc">${accOpts}</select>
+          <input id="fvAmount" type="number" step="0.01" placeholder="Belopp (${esc(cur)})" required>
+          <button type="submit" class="primary">+ Skapa utkast</button>
+        </form>
+        ${state.finVouchers.length === 0 ? `<p style="color:var(--muted);">Inga verifikat i denna bok &auml;n.</p>` :
+          state.finVouchers.map(v => `
+            <div class="card" style="margin-bottom:8px;border-left:3px solid ${v.status === 'posted' ? 'var(--ok)' : 'var(--accent)'};">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div>
+                  <span class="pill ${v.status === 'posted' ? 'ok' : 'accent'}">${v.status === 'posted' ? esc(v.series + String(v.voucher_number)) : 'UTKAST'}</span>
+                  <strong>${esc(v.voucher_date)}</strong> &mdash; ${esc(v.description)}
+                  ${v.counterparty ? `<span style="color:var(--muted);">(${esc(v.counterparty)})</span>` : ""}
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <strong>${esc(fmtMoney(v.total_debit_minor, cur))}</strong>
+                  ${v.status === 'draft'
+                    ? `<button class="primary" onclick="postFinVoucher('${esc(v.id)}')">Godk&auml;nn &amp; Bokf&ouml;r</button>
+                       <button onclick="deleteDraftFinVoucher('${esc(v.id)}')">Ta bort</button>`
+                    : `<button onclick="reverseFinVoucher('${esc(v.id)}')">R&auml;ttelseverifikat</button>`}
+                </div>
+              </div>
+              <div style="font-size:12px;margin-top:6px;color:var(--muted);">
+                ${v.lines.map(l => `<div><code>${esc(l.account_code)}</code> ${esc(l.account_name)} &mdash; D: ${esc(fmtMoney(l.debit_minor, l.currency))} / K: ${esc(fmtMoney(l.credit_minor, l.currency))}</div>`).join("")}
+              </div>
+            </div>`).join("")}`;
+
+      // 3. Bank reconciliation
+      const bv = document.getElementById("finViewBank");
+      bv.innerHTML = state.finBankTxs.length === 0
+        ? `<p style="color:var(--muted);">Inga importerade banktransaktioner i denna bok &auml;n.</p>`
+        : `<table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="text-align:left;border-bottom:1px solid var(--border);">
+              <th>Datum</th><th>Text</th><th style="text-align:right;">Belopp</th><th>Status</th><th>Motkonto &amp; &Aring;tg&auml;rd</th>
+            </tr></thead>
+            <tbody>
+              ${state.finBankTxs.map(t => `<tr style="border-bottom:1px solid var(--border);">
+                <td>${esc(t.tx_date)}</td>
+                <td>${esc(t.description)} <span style="color:var(--muted);font-size:11px;">${esc(t.source_file)}</span></td>
+                <td style="text-align:right;color:${t.amount_minor >= 0 ? 'var(--ok)' : 'inherit'};"><strong>${esc(fmtMoney(t.amount_minor, t.currency))}</strong></td>
+                <td><span class="pill ${t.status === 'reconciled' ? 'ok' : t.status === 'draft_matched' ? 'accent' : ''}">${esc(t.status)}</span></td>
+                <td>${t.status === 'unmatched' ? `
+                  <select id="contra_${esc(t.id)}" style="max-width:210px;">
+                    ${state.finAccounts.map(a => `<option value="${esc(a.code)}" ${a.code === t.suggested_account_code ? 'selected' : ''}>${esc(a.code)} ${esc(a.name)}</option>`).join("")}
+                  </select>
+                  <button onclick="reconcileTx('${esc(t.id)}', false)">Utkast</button>
+                  <button class="primary" onclick="reconcileTx('${esc(t.id)}', true)">Bokf&ouml;r</button>` : `<code>${esc(t.voucher_id || '')}</code>`}
+                </td>
+              </tr>`).join("")}
+            </tbody>
+          </table>`;
+
+      // 4. Consulting Time & Cool Company
+      const cv = document.getElementById("finViewConsulting");
+      const cs = state.finConsulting;
+      cv.innerHTML = `
+        ${cs ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:12px;">
+          <div class="card"><div style="font-size:11px;color:var(--muted);">Ofakturerat</div><strong>${cs.total_unbilled_hours.toFixed(1)} h (${esc(fmtMoney(cs.total_unbilled_minor, cur))})</strong></div>
+          <div class="card"><div style="font-size:11px;color:var(--muted);">Fakturerat exkl. moms</div><strong>${esc(fmtMoney(cs.total_invoiced_net_minor, cur))}</strong></div>
+          <div class="card"><div style="font-size:11px;color:var(--muted);">Betalt</div><strong style="color:var(--ok);">${esc(fmtMoney(cs.total_paid_net_minor, cur))}</strong></div>
+          <div class="card"><div style="font-size:11px;color:var(--muted);">Utest&aring;ende</div><strong>${esc(fmtMoney(cs.total_outstanding_net_minor, cur))}</strong></div>
+          <div class="card"><div style="font-size:11px;color:var(--muted);">Nettol&ouml;n utbetald</div><strong>${esc(fmtMoney(cs.total_net_payout_minor, cur))}</strong></div>
+        </div>` : ""}
+        <form onsubmit="submitFinTime(event)" class="card" style="margin-bottom:12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;">
+          <input id="ftDate" type="date" value="${new Date().toISOString().slice(0,10)}" required>
+          <select id="ftOrg">${state.orgs.map(o => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select>
+          <input id="ftHours" type="number" step="0.25" placeholder="Timmar (t.ex. 3.5)" required>
+          <input id="ftRate" type="number" value="850" placeholder="kr/h" required>
+          <input id="ftDesc" placeholder="Beskrivning av utf&ouml;rt arbete" required>
+          <button type="submit" class="primary">+ Logga tid</button>
+        </form>
+        <h3>Fakturor (Cool Company &amp; leverant&ouml;rer)</h3>
+        ${state.finInvoices.length === 0 ? `<p style="color:var(--muted);">Inga fakturor &auml;n.</p>` :
+          `<table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:14px;">
+            <thead><tr style="text-align:left;border-bottom:1px solid var(--border);">
+              <th>Datum</th><th>Nr / Kanal</th><th>Motpart</th><th>Period / Timmar</th><th style="text-align:right;">Exkl. moms</th><th style="text-align:right;">Nettol&ouml;n</th><th>Status</th>
+            </tr></thead>
+            <tbody>${state.finInvoices.map(i => `<tr style="border-bottom:1px solid var(--border);">
+              <td>${esc(i.issue_date)}</td>
+              <td><code>${esc(i.invoice_number || i.id)}</code> <span class="pill">${esc(i.channel)}</span></td>
+              <td>${esc(i.counterparty_name)}</td>
+              <td>${esc(i.period_start)}${i.period_end ? " &rarr; " + esc(i.period_end) : ""}${i.hours_billed ? " (" + i.hours_billed + " h)" : ""}</td>
+              <td style="text-align:right;"><strong>${esc(fmtMoney(i.net_minor, i.currency))}</strong></td>
+              <td style="text-align:right;">${i.net_payout_minor ? esc(fmtMoney(i.net_payout_minor, i.currency)) : "&mdash;"}</td>
+              <td>
+                <span class="pill ${i.status === 'paid' ? 'ok' : 'accent'}">${esc(i.status)}</span>
+                ${i.status !== 'paid' ? `<button onclick="markInvoicePaid('${esc(i.id)}')">Markera betald</button>` : ""}
+              </td>
+            </tr>`).join("")}</tbody>
+          </table>`}
+        <h3>Loggade timmar</h3>
+        ${state.finTime.length === 0 ? `<p style="color:var(--muted);">Inga tidsrader loggade &auml;n.</p>` :
+          `<table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="text-align:left;border-bottom:1px solid var(--border);">
+              <th>Datum</th><th>Kund/Org</th><th>Beskrivning</th><th style="text-align:right;">Timmar</th><th style="text-align:right;">Belopp</th><th>Status</th>
+            </tr></thead>
+            <tbody>${state.finTime.map(t => `<tr style="border-bottom:1px solid var(--border);">
+              <td>${esc(t.work_date)}</td>
+              <td><code>${esc(t.org_id)}</code></td>
+              <td>${esc(t.description)}</td>
+              <td style="text-align:right;">${t.hours.toFixed(2)} h</td>
+              <td style="text-align:right;">${esc(fmtMoney(t.amount_minor, cur))}</td>
+              <td><span class="pill ${t.status === 'invoiced' ? 'ok' : ''}">${esc(t.status)}</span></td>
+            </tr>`).join("")}</tbody>
+          </table>`}`;
+
+      // 5. Household Rolling 25->24 Budget
+      const hb = document.getElementById("finViewBudget");
+      const b = state.finBudget;
+      if (!b || !b.periods || b.periods.length === 0) {
+        hb.innerHTML = `<p style="color:var(--muted);">Inga kvittorader i denna bok &auml;n. V&auml;lj Familjens bok f&ouml;r att se 25&rarr;24-budget och matkategorier.</p>`;
+      } else {
+        hb.innerHTML = `
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin-bottom:12px;">
+            <div class="card"><div style="font-size:11px;color:var(--muted);">M&aring;lbudget (dag ${b.budget_cycle_day}&rarr;${b.budget_cycle_day-1})</div><strong>${esc(fmtMoney(b.monthly_budget_minor, cur))}</strong></div>
+            <div class="card"><div style="font-size:11px;color:var(--muted);">Ackumulerat mat/courses</div><strong>${esc(fmtMoney(b.cumulative_grocery_minor, cur))}</strong></div>
+            <div class="card"><div style="font-size:11px;color:var(--muted);">&Ouml;vriga kvitton</div><strong>${esc(fmtMoney(b.cumulative_non_grocery_minor, cur))}</strong></div>
+            <div class="card"><div style="font-size:11px;color:var(--muted);">Totalt alla kvitton</div><strong>${esc(fmtMoney(b.cumulative_total_minor, cur))}</strong></div>
+          </div>
+          ${b.periods.map(p => {
+            const pct = Math.min(100, Math.round((p.grocery_total_minor / Math.max(1, p.budget_target_minor)) * 100));
+            return `<div class="card" style="margin-bottom:10px;">
+              <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                <strong>Period ${esc(p.budget_period)}</strong>
+                <span>Courses: <b>${esc(fmtMoney(p.grocery_total_minor, cur))}</b> / ${esc(fmtMoney(p.budget_target_minor, cur))} (${pct}%) &middot; Kvar: <b style="color:${p.remaining_minor >= 0 ? 'var(--ok)' : 'var(--urgent)'};">${esc(fmtMoney(p.remaining_minor, cur))}</b> &middot; ${p.receipt_count} kvitton (${p.item_count} rader)</span>
+              </div>
+              <div style="height:8px;background:var(--border);border-radius:4px;overflow:hidden;margin:8px 0;">
+                <div style="height:100%;width:${pct}%;background:${p.remaining_minor >= 0 ? 'var(--ok)' : 'var(--urgent)'};"></div>
+              </div>
+              <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted);">
+                ${p.by_category.slice(0, 8).map(([c, amt]) => `<span>${esc(c)}: <b>${esc(fmtMoney(amt, cur))}</b></span>`).join("")}
+              </div>
+              <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-top:4px;">
+                Butiker: ${p.by_store.slice(0, 6).map(([s, amt]) => `${esc(s)} (${esc(fmtMoney(amt, cur))})`).join(" · ")}
+              </div>
+            </div>`;
+          }).join("")}`;
+      }
+    }
+
+    async function submitNewFinBook(ev) {
+      ev.preventDefault();
+      const res = await api("/api/v1/finance/books", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("finNewBookName").value.trim(),
+          org_id: document.getElementById("finNewBookOrg").value,
+          entity_type: document.getElementById("finNewBookType").value,
+          chart_standard: document.getElementById("finNewBookChart").value,
+          org_number: document.getElementById("finNewBookOrgNr").value.trim(),
+          currency: document.getElementById("finNewBookCur").value.trim() || "SEK",
+          initial_fiscal_year: new Date().getFullYear()
+        })
+      });
+      toggleFinModal(null);
+      await refreshAll();
+      if (res.book) await selectFinBook(res.book.id);
+    }
+
+    async function submitQuickVoucher(ev) {
+      ev.preventDefault();
+      const amt = Math.round(parseFloat(document.getElementById("fvAmount").value) * 100);
+      await api(`/api/v1/finance/books/${encodeURIComponent(state.finBookId)}/vouchers`, {
+        method: "POST",
+        body: JSON.stringify({
+          book_id: state.finBookId,
+          voucher_date: document.getElementById("fvDate").value,
+          description: document.getElementById("fvDesc").value.trim(),
+          lines: [
+            { account_code: document.getElementById("fvDebAcc").value, debit_minor: amt, credit_minor: 0 },
+            { account_code: document.getElementById("fvCredAcc").value, debit_minor: 0, credit_minor: amt }
+          ]
+        })
+      });
+      await loadFinBook(state.finBookId);
+    }
+
+    async function postFinVoucher(id) {
+      await api(`/api/v1/finance/vouchers/${encodeURIComponent(id)}/post`, { method: "POST", body: "{}" });
+      await loadFinBook(state.finBookId);
+    }
+
+    async function deleteDraftFinVoucher(id) {
+      await api(`/api/v1/finance/vouchers/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await loadFinBook(state.finBookId);
+    }
+
+    async function reverseFinVoucher(id) {
+      const reason = prompt("Orsak till r\u00e4ttelseverifikat (valfritt):") || "";
+      await api(`/api/v1/finance/vouchers/${encodeURIComponent(id)}/reverse`, {
+        method: "POST",
+        body: JSON.stringify({ reason })
+      });
+      await loadFinBook(state.finBookId);
+    }
+
+    async function reconcileTx(txId, autoPost) {
+      const contra = document.getElementById("contra_" + txId)?.value;
+      await api(`/api/v1/finance/bank-transactions/${encodeURIComponent(txId)}/reconcile`, {
+        method: "POST",
+        body: JSON.stringify({ contra_account_code: contra, auto_post: autoPost })
+      });
+      await loadFinBook(state.finBookId);
+    }
+
+    async function submitFinTime(ev) {
+      ev.preventDefault();
+      await api(`/api/v1/finance/books/${encodeURIComponent(state.finBookId)}/time-entries`, {
+        method: "POST",
+        body: JSON.stringify({
+          book_id: state.finBookId,
+          org_id: document.getElementById("ftOrg").value,
+          work_date: document.getElementById("ftDate").value,
+          hours: parseFloat(document.getElementById("ftHours").value),
+          hourly_rate_minor: Math.round(parseFloat(document.getElementById("ftRate").value) * 100),
+          description: document.getElementById("ftDesc").value.trim()
+        })
+      });
+      document.getElementById("ftDesc").value = "";
+      await loadFinBook(state.finBookId);
+    }
+
+    async function markInvoicePaid(id) {
+      const today = new Date().toISOString().slice(0, 10);
+      await api(`/api/v1/finance/invoices/${encodeURIComponent(id)}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: "paid", paid_date: today })
+      });
+      await loadFinBook(state.finBookId);
+    }
+
+    function downloadSie4e() {
+      if (!state.finBookId) return;
+      const inc = document.getElementById("finIncludeDrafts")?.checked ? "true" : "false";
+      window.location.href = `/api/v1/finance/books/${encodeURIComponent(state.finBookId)}/sie4e?include_drafts=${inc}`;
+    }
 
     async function submitNewCase(ev) {
       ev.preventDefault();

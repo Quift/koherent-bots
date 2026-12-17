@@ -264,6 +264,95 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(crm_unlink_deal_contact_handler),
         )
         .route("/api/v1/crm/interactions", post(crm_log_interaction_handler))
+        // E14 — Multi-Entity Ledger, SIE 4, Household Budget & Consulting Billing
+        .route(
+            "/api/v1/finance/books",
+            get(fin_list_books_handler).post(fin_create_book_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/accounts",
+            get(fin_list_accounts_handler).post(fin_upsert_account_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/fiscal-years",
+            get(fin_list_fys_handler).post(fin_create_fy_handler),
+        )
+        .route(
+            "/api/v1/finance/fiscal-years/{fy_id}/lock",
+            post(fin_lock_fy_handler),
+        )
+        .route(
+            "/api/v1/finance/fiscal-years/{fy_id}/opening-balance",
+            post(fin_set_ib_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/vouchers",
+            get(fin_list_vouchers_handler).post(fin_create_voucher_handler),
+        )
+        .route(
+            "/api/v1/finance/vouchers/{id}",
+            get(fin_get_voucher_handler).delete(fin_delete_draft_voucher_handler),
+        )
+        .route(
+            "/api/v1/finance/vouchers/{id}/post",
+            post(fin_post_voucher_handler),
+        )
+        .route(
+            "/api/v1/finance/vouchers/{id}/reverse",
+            post(fin_reverse_voucher_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/bank-accounts",
+            get(fin_list_bank_accounts_handler).post(fin_upsert_bank_account_handler),
+        )
+        .route(
+            "/api/v1/finance/bank-accounts/{bank_account_id}/import",
+            post(fin_import_bank_txs_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/bank-transactions",
+            get(fin_list_bank_txs_handler),
+        )
+        .route(
+            "/api/v1/finance/bank-transactions/{tx_id}/reconcile",
+            post(fin_reconcile_bank_tx_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/receipts",
+            get(fin_list_receipts_handler).post(fin_add_receipts_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/household-budget",
+            get(fin_household_budget_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/time-entries",
+            get(fin_list_time_handler).post(fin_log_time_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/invoices",
+            get(fin_list_invoices_handler).post(fin_create_invoice_handler),
+        )
+        .route(
+            "/api/v1/finance/invoices/{id}/status",
+            post(fin_update_invoice_status_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/consulting-summary",
+            get(fin_consulting_summary_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/report",
+            get(fin_report_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/sie4e",
+            get(fin_export_sie4e_handler),
+        )
+        .route(
+            "/api/v1/finance/books/{book_id}/sie4-import",
+            post(fin_import_sie4_handler),
+        )
         .route("/api/v1/tasks/{id}/toggle", post(toggle_task_handler))
         .route(
             "/api/v1/documents",
@@ -2095,4 +2184,512 @@ async fn crm_unlink_deal_contact_handler(
     let actor = authenticate(&state, &db, &headers, None)?;
     let deal_contacts = db.crm_unlink_deal_contact(&actor, &id, &contact_id)?;
     Ok(Json(serde_json::json!({ "ok": true, "deal_contacts": deal_contacts })))
+}
+
+// ============================================================================
+// E14 — Koherent Ledger & Finance Handlers
+// ============================================================================
+
+#[derive(Deserialize)]
+struct FinBooksQuery {
+    org_id: Option<String>,
+}
+
+async fn fin_list_books_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FinBooksQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let books = db.fin_list_books(&actor, q.org_id.as_deref())?;
+    Ok(Json(serde_json::json!({ "books": books })))
+}
+
+async fn fin_create_book_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::finance::NewFinBook>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let book = db.fin_create_book(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "book": book })))
+}
+
+async fn fin_list_accounts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let accounts = db.fin_list_accounts(&actor, &book_id)?;
+    Ok(Json(serde_json::json!({ "accounts": accounts })))
+}
+
+async fn fin_upsert_account_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Json(mut req): Json<crate::finance::NewFinAccount>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    req.book_id = book_id;
+    let account = db.fin_upsert_account(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "account": account })))
+}
+
+async fn fin_list_fys_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let fiscal_years = db.fin_list_fiscal_years(&actor, &book_id)?;
+    Ok(Json(serde_json::json!({ "fiscal_years": fiscal_years })))
+}
+
+async fn fin_create_fy_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Json(mut req): Json<crate::finance::NewFinFiscalYear>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    req.book_id = book_id;
+    let fy = db.fin_create_fiscal_year(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "fiscal_year": fy })))
+}
+
+async fn fin_lock_fy_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(fy_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let fy = db.fin_lock_fiscal_year(&actor, &fy_id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "fiscal_year": fy })))
+}
+
+#[derive(Deserialize)]
+struct SetIbReq {
+    account_code: String,
+    balance_minor: i64,
+}
+
+async fn fin_set_ib_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(fy_id): AxumPath<String>,
+    Json(req): Json<SetIbReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    db.fin_set_opening_balance(&actor, &fy_id, &req.account_code, req.balance_minor)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct FinVouchersQuery {
+    fiscal_year_id: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn fin_list_vouchers_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Query(q): Query<FinVouchersQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let vouchers = db.fin_list_vouchers(
+        &actor,
+        &book_id,
+        q.fiscal_year_id.as_deref(),
+        q.status.as_deref(),
+        q.limit.unwrap_or(200),
+    )?;
+    Ok(Json(serde_json::json!({ "vouchers": vouchers })))
+}
+
+async fn fin_create_voucher_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Json(mut req): Json<crate::finance::NewFinVoucher>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    req.book_id = book_id;
+    let voucher = db.fin_create_voucher(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "voucher": voucher })))
+}
+
+async fn fin_get_voucher_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let voucher = db.fin_get_voucher(&actor, &id)?;
+    Ok(Json(serde_json::json!({ "voucher": voucher })))
+}
+
+async fn fin_delete_draft_voucher_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    db.fin_delete_draft_voucher(&actor, &id)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn fin_post_voucher_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let voucher = db.fin_post_voucher(&actor, &id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "voucher": voucher })))
+}
+
+#[derive(Deserialize, Default)]
+struct ReverseVoucherReq {
+    reversal_date: Option<String>,
+    reason: Option<String>,
+}
+
+async fn fin_reverse_voucher_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<ReverseVoucherReq>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let voucher = db.fin_reverse_voucher(
+        &actor,
+        &id,
+        req.reversal_date.as_deref(),
+        req.reason.as_deref(),
+    )?;
+    Ok(Json(serde_json::json!({ "ok": true, "voucher": voucher })))
+}
+
+async fn fin_list_bank_accounts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let bank_accounts = db.fin_list_bank_accounts(&actor, &book_id)?;
+    Ok(Json(serde_json::json!({ "bank_accounts": bank_accounts })))
+}
+
+async fn fin_upsert_bank_account_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Json(mut req): Json<crate::finance::NewFinBankAccount>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    req.book_id = book_id;
+    let bank_account = db.fin_upsert_bank_account(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "bank_account": bank_account })))
+}
+
+#[derive(Deserialize)]
+struct ImportBankTxsReq {
+    transactions: Vec<crate::finance::NewFinBankTransaction>,
+}
+
+async fn fin_import_bank_txs_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(bank_account_id): AxumPath<String>,
+    Json(req): Json<ImportBankTxsReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let result = db.fin_import_bank_transactions(&actor, &bank_account_id, req.transactions)?;
+    Ok(Json(serde_json::json!({ "ok": true, "result": result })))
+}
+
+#[derive(Deserialize)]
+struct FinBankTxsQuery {
+    status: Option<String>,
+    bank_account_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn fin_list_bank_txs_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Query(q): Query<FinBankTxsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let transactions = db.fin_list_bank_transactions(
+        &actor,
+        &book_id,
+        q.status.as_deref(),
+        q.bank_account_id.as_deref(),
+        q.limit.unwrap_or(500),
+    )?;
+    Ok(Json(serde_json::json!({ "transactions": transactions })))
+}
+
+async fn fin_reconcile_bank_tx_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(tx_id): AxumPath<String>,
+    Json(req): Json<crate::finance::ReconcileBankTxRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let transaction = db.fin_reconcile_bank_tx(&actor, &tx_id, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "transaction": transaction })))
+}
+
+#[derive(Deserialize)]
+struct FinReceiptsQuery {
+    budget_period: Option<String>,
+    store: Option<String>,
+    category: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn fin_list_receipts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Query(q): Query<FinReceiptsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let items = db.fin_list_receipt_items(
+        &actor,
+        &book_id,
+        q.budget_period.as_deref(),
+        q.store.as_deref(),
+        q.category.as_deref(),
+        q.limit.unwrap_or(1000),
+    )?;
+    Ok(Json(serde_json::json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct AddReceiptsReq {
+    items: Vec<crate::finance::NewFinReceiptItem>,
+}
+
+async fn fin_add_receipts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Json(req): Json<AddReceiptsReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let inserted = db.fin_add_receipt_items(&actor, &book_id, req.items)?;
+    Ok(Json(serde_json::json!({ "ok": true, "inserted": inserted })))
+}
+
+async fn fin_household_budget_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let report = db.fin_household_budget_report(&actor, &book_id)?;
+    Ok(Json(serde_json::json!({ "report": report })))
+}
+
+#[derive(Deserialize)]
+struct FinTimeQuery {
+    org_id: Option<String>,
+    status: Option<String>,
+}
+
+async fn fin_list_time_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Query(q): Query<FinTimeQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let entries = db.fin_list_time_entries(&actor, &book_id, q.org_id.as_deref(), q.status.as_deref())?;
+    Ok(Json(serde_json::json!({ "entries": entries })))
+}
+
+async fn fin_log_time_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Json(mut req): Json<crate::finance::NewFinTimeEntry>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    req.book_id = book_id;
+    let entry = db.fin_log_time(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "entry": entry })))
+}
+
+#[derive(Deserialize)]
+struct FinInvoicesQuery {
+    direction: Option<String>,
+    status: Option<String>,
+}
+
+async fn fin_list_invoices_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Query(q): Query<FinInvoicesQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let invoices = db.fin_list_invoices(
+        &actor,
+        &book_id,
+        q.direction.as_deref(),
+        q.status.as_deref(),
+    )?;
+    Ok(Json(serde_json::json!({ "invoices": invoices })))
+}
+
+async fn fin_create_invoice_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Json(mut req): Json<crate::finance::NewFinInvoice>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    req.book_id = book_id;
+    let invoice = db.fin_create_invoice(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "invoice": invoice })))
+}
+
+#[derive(Deserialize)]
+struct UpdateInvoiceStatusReq {
+    status: String,
+    paid_date: Option<String>,
+    net_payout_minor: Option<i64>,
+}
+
+async fn fin_update_invoice_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateInvoiceStatusReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let invoice = db.fin_update_invoice_status(
+        &actor,
+        &id,
+        &req.status,
+        req.paid_date.as_deref(),
+        req.net_payout_minor,
+    )?;
+    Ok(Json(serde_json::json!({ "ok": true, "invoice": invoice })))
+}
+
+async fn fin_consulting_summary_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let summary = db.fin_consulting_summary(&actor, &book_id)?;
+    Ok(Json(serde_json::json!({ "summary": summary })))
+}
+
+#[derive(Deserialize)]
+struct FinReportQuery {
+    fiscal_year_id: Option<String>,
+    include_drafts: Option<bool>,
+}
+
+async fn fin_report_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Query(q): Query<FinReportQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let report = db.fin_report(
+        &actor,
+        &book_id,
+        q.fiscal_year_id.as_deref(),
+        q.include_drafts.unwrap_or(false),
+    )?;
+    Ok(Json(serde_json::json!({ "report": report })))
+}
+
+async fn fin_export_sie4e_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Query(q): Query<FinReportQuery>,
+) -> Result<Response, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let bytes = db.fin_export_sie4e_pc8(
+        &actor,
+        &book_id,
+        q.fiscal_year_id.as_deref(),
+        q.include_drafts.unwrap_or(false),
+    )?;
+    let filename = format!("{book_id}.se");
+    let mut resp = Response::new(axum::body::Body::from(bytes));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/plain; charset=IBM437"),
+    );
+    if let Ok(cd) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut()
+            .insert(axum::http::header::CONTENT_DISPOSITION, cd);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct SieImportReq {
+    sie_text: String,
+    #[serde(default)]
+    auto_post: bool,
+}
+
+async fn fin_import_sie4_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(book_id): AxumPath<String>,
+    Json(req): Json<SieImportReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let result = db.fin_import_sie4(&actor, &book_id, req.sie_text.as_bytes(), req.auto_post)?;
+    Ok(Json(serde_json::json!({ "ok": true, "result": result })))
 }
