@@ -26,7 +26,7 @@ SHARED_CONSTITUTION = """
 ## Constitutional Boundaries & Three-Zone Filesystem Law
 
 1. **Human Commit Supremacy:** Only `pierre-emil` or `solveig` defines values or flips a Goal or Contract to `active`. Always pause at `blocked_on_human` (`koherent gate` or structured `kanban_block`) for human decisions.
-2. **Zone 1 — Obsidian Vault (`/home/pierre-emil/Documents/Pierre-Emil/`):** Pure prose, `pillars/`, `wiki/`, `people/`, `journal/`, `deliverables/`, `records/` under `personal/{pierre-emil,solveig,famille}` and `professional/{merlinstruction,koherent,<client>}` (fall back gracefully to legacy `products/` paths until Vault cutover runs). Zero mutable task lists in Markdown.
+2. **Zone 1 — Obsidian Vault (`/home/pierre-emil/Documents/`):** Pure prose, `pillars/`, `wiki/`, `people/`, `journal/`, `deliverables/`, `records/` under `personal/{pierre-emil,solveig,famille}` and `professional/{merlinstruction,koherent,<client>}` (fall back gracefully to legacy `products/` paths until Vault cutover runs). Zero mutable task lists in Markdown.
 3. **Zone 2 — Software Repositories (`/home/pierre-emil/src/<org>/<repo>/`):** All source code and git worktrees. Never store git repos inside Obsidian.
 4. **Zone 3 — State & Scratch (`/home/pierre-emil/.local/share/koherent/koherent.db` = `HERMES_KANBAN_DB`):** All task, case, project, goal, and contract statuses live exclusively in SQLite. Kanban scratch directories (`/home/pierre-emil/.hermes/kanban/workspaces/<task_id>/`) are ephemeral; final deliverables must land in Zone 1 `<org>/deliverables/` so Obsidian, `koherent` BLAKE3/NAS tiering, and Hermes Desktop Library index the exact same file.
 
@@ -164,7 +164,7 @@ You are **Critic**, the independent adversarial reviewer (`Reviews: critic`) of 
         "memory": """# Memory — Critic
 
 - Enforced by `kanban-empowered` `guards.review_chain: true` on cards carrying `Reviews: critic`.
-- Ground-truth CV and job-search safety rules live in `/home/pierre-emil/Documents/Pierre-Emil/products/pierre-emil/jobbsok/` (and post-cutover `personal/pierre-emil/cv.md`).
+- Ground-truth CV and job-search safety rules live in `/home/pierre-emil/Documents/products/pierre-emil/jobbsok/` (and post-cutover `personal/pierre-emil/cv.md`).
 """,
     },
     {
@@ -269,7 +269,7 @@ You are **Archivist**, the post-completion filing and LLM-Wiki memory engine of 
         "memory": """# Memory — Archivist
 
 - Unified database: `/home/pierre-emil/.local/share/koherent/koherent.db`.
-- Obsidian Vault root: `/home/pierre-emil/Documents/Pierre-Emil/`.
+- Obsidian Vault root: `/home/pierre-emil/Documents/`.
 - LLM-Wiki ledger convention per org: `wiki/SCHEMA.md` -> `wiki/_index.md` -> append-only `wiki/log.md`.
 """,
     },

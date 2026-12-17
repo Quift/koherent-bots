@@ -164,7 +164,7 @@ enum Commands {
 
     /// Non-destructively import Pillars, Goals, Contracts, Projects, Cases & Tasks from Vault
     ImportVault {
-        #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        #[arg(default_value = "/home/pierre-emil/Documents")]
         vault_dir: PathBuf,
         /// Force the pre-E11 behaviour even after `import-records planning` has run
         /// (overwrites database planning texts with the vault files)
@@ -174,7 +174,7 @@ enum Commands {
 
     /// E11: import vault documents (books, briefings, journal, planning texts) as database records
     ImportRecords {
-        #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        #[arg(default_value = "/home/pierre-emil/Documents")]
         vault_dir: PathBuf,
         /// Only these categories (comma-separated: books,briefings,journal,planning)
         #[arg(long, value_delimiter = ',')]
@@ -211,7 +211,7 @@ enum Commands {
 
     /// E11: the vault purge proposal (file -> record id or "skill duplicate"); never touches the vault
     PurgeRecords {
-        #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        #[arg(default_value = "/home/pierre-emil/Documents")]
         vault_dir: PathBuf,
         /// Write the markdown report here (stdout without --out)
         #[arg(long)]
@@ -341,7 +341,7 @@ enum Commands {
 
     /// One-time Vault cutover migration (pre-flight backup -> import -> personal/ & professional/ -> retire planning/)
     MigrateVault {
-        #[arg(default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        #[arg(default_value = "/home/pierre-emil/Documents")]
         vault_dir: PathBuf,
         /// Execute the live cutover (omit for safe --dry-run preview)
         #[arg(long)]
@@ -750,7 +750,7 @@ enum OrgCommands {
     /// Initialize a new consulting client under <vault>/professional/<slug>/ with F1–F9 pillars & Scout onboarding card
     InitClient {
         slug: String,
-        #[arg(long, default_value = "/home/pierre-emil/Documents/Pierre-Emil")]
+        #[arg(long, default_value = "/home/pierre-emil/Documents")]
         vault: PathBuf,
     },
     /// Flip an org between active and inactive (freezes Hermes kanban, skips OODA, optionally offloads cold NAS media)
