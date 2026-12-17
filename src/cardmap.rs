@@ -27,7 +27,7 @@ use crate::context::{
 };
 use crate::db::Database;
 use crate::models::Actor;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -119,11 +119,7 @@ pub fn open_kanban_ro(path: &Path) -> Option<Connection> {
     if !path.is_file() {
         return None;
     }
-    let c = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
+    let c = crate::db::open_ro_connection(path).ok()?;
     c.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
     Some(c)
 }
@@ -228,10 +224,7 @@ pub fn linked_cards(conn: &Connection, id: &str, parents: bool) -> Vec<Card> {
 }
 
 /// Letar kortet i kandidaterna i ordning; första träffen gäller.
-pub fn find_card(
-    cands: &[PathBuf],
-    id: &str,
-) -> Result<(Card, Vec<Card>, Vec<Card>), MapError> {
+pub fn find_card(cands: &[PathBuf], id: &str) -> Result<(Card, Vec<Card>, Vec<Card>), MapError> {
     for p in cands {
         let Some(conn) = open_kanban_ro(p) else {
             continue;
@@ -264,7 +257,12 @@ pub fn body_line(body: &str, key: &str) -> Option<String> {
         let n = key.chars().count();
         let head: String = t.chars().take(n).collect();
         if head.eq_ignore_ascii_case(key)
-            && let Some(rest) = t.chars().skip(n).collect::<String>().trim_start().strip_prefix(':')
+            && let Some(rest) = t
+                .chars()
+                .skip(n)
+                .collect::<String>()
+                .trim_start()
+                .strip_prefix(':')
         {
             return Some(rest.trim().to_string());
         }
@@ -301,7 +299,10 @@ pub fn read_first(body: &str) -> Vec<String> {
     for l in body.lines() {
         let t = l.trim_start();
         if t.starts_with('#') {
-            inside = t.trim_start_matches('#').trim().eq_ignore_ascii_case("läs först");
+            inside = t
+                .trim_start_matches('#')
+                .trim()
+                .eq_ignore_ascii_case("läs först");
             continue;
         }
         if !inside {
@@ -394,7 +395,12 @@ fn own_steps(card: &Card, via_line: Via, via_key: Via, via_id: Via) -> Vec<(Via,
 pub fn case_candidates(card: &Card, parents: &[Card]) -> Vec<(Via, String)> {
     let mut all = own_steps(card, Via::CaseLine, Via::IdempotencyKey, Via::CaseId);
     for p in parents {
-        all.extend(own_steps(p, Via::ParentCard, Via::ParentCard, Via::ParentCard));
+        all.extend(own_steps(
+            p,
+            Via::ParentCard,
+            Via::ParentCard,
+            Via::ParentCard,
+        ));
     }
     let mut seen: HashSet<String> = HashSet::new();
     all.retain(|(_, id)| seen.insert(id.clone()));
@@ -638,7 +644,9 @@ pub fn make_map(opts: &MapOpts, src: &dyn Source) -> Result<MapOutput, MapError>
             .ok_or_else(|| MapError::other("tenanten gick inte att läsa"))?,
     };
 
-    let json = compose(opts, &card, &parents, &children, via, link_case, ctx, &viewer);
+    let json = compose(
+        opts, &card, &parents, &children, via, link_case, ctx, &viewer,
+    );
     let markdown = render(&json, opts.full, &opts.task);
     Ok(MapOutput { json, markdown })
 }
@@ -657,6 +665,11 @@ fn compose(
     let full = opts.full;
     let vault = vault_root(opts);
     let tenant = ctx["tenant"].as_str().unwrap_or_default().to_string();
+    // D5/E12a-09: a card link never carries another tenant's card title/status into this map.
+    let same_tenant = |c: &&Card| c.tenant.as_deref().unwrap_or_default() == tenant;
+    let parents: Vec<Card> = parents.iter().filter(same_tenant).cloned().collect();
+    let children: Vec<Card> = children.iter().filter(same_tenant).cloned().collect();
+    let (parents, children) = (&parents[..], &children[..]);
     let allowed = |p: &String| path_allowed(p, &tenant);
     let disp = |p: &String| display_path(p, vault.as_deref());
 
@@ -718,7 +731,9 @@ fn compose(
         material.push(json!({ "kind": "spec", "paths": shown, "warn": warn }));
     }
     if !read.is_empty() {
-        material.push(json!({ "kind": "read", "paths": read.iter().take(read_show).collect::<Vec<_>>() }));
+        material.push(
+            json!({ "kind": "read", "paths": read.iter().take(read_show).collect::<Vec<_>>() }),
+        );
     }
     if let Some(r) = &repo {
         material.push(json!({ "kind": "repo", "paths": [r] }));
@@ -839,7 +854,10 @@ fn level_label(level: &str) -> &'static str {
 fn non_ok_value(e: &Value) -> Option<String> {
     let level = s(e, "level");
     match s(e, "state") {
-        "closed" => Some(format!("⚠ {} ej tillgänglig för tenanten", level_text(level))),
+        "closed" => Some(format!(
+            "⚠ {} ej tillgänglig för tenanten",
+            level_text(level)
+        )),
         "missing" => Some(format!("⚠ saknas ({})", s(e, "reason"))),
         "ok" => None,
         _ => Some("—".to_string()),
@@ -923,7 +941,11 @@ pub fn render(v: &Value, full: bool, task: &str) -> String {
                 }
                 "project" => out.push(row(
                     label,
-                    &format!("{title} · {} · {}  [{id}]", s(e, "status"), s(e, "priority")),
+                    &format!(
+                        "{title} · {} · {}  [{id}]",
+                        s(e, "status"),
+                        s(e, "priority")
+                    ),
                 )),
                 _ => {
                     out.push(row(
@@ -955,7 +977,10 @@ pub fn render(v: &Value, full: bool, task: &str) -> String {
         kort.push(ws);
     }
     kort.push(format!("Gate: {}", card["gate"].as_str().unwrap_or("–")));
-    kort.push(format!("Reviews: {}", card["reviews"].as_str().unwrap_or("–")));
+    kort.push(format!(
+        "Reviews: {}",
+        card["reviews"].as_str().unwrap_or("–")
+    ));
     out.push(row("Kort", &kort.join(" · ")));
     let mut links: Vec<String> = Vec::new();
     let after: Vec<String> = v["card_links"]["after"]
@@ -1130,11 +1155,7 @@ pub fn render(v: &Value, full: bool, task: &str) -> String {
 
 /// Lokalt läge utan att skriva: öppnar `db_path` skrivskyddat. Betraktaren är `actor_id`; en okänd
 /// actor behandlas som människa utan medlemskap (fail closed).
-pub fn run_local(
-    db_path: &Path,
-    actor_id: &str,
-    opts: &MapOpts,
-) -> Result<MapOutput, MapError> {
+pub fn run_local(db_path: &Path, actor_id: &str, opts: &MapOpts) -> Result<MapOutput, MapError> {
     let db = Database::open_readonly(db_path).map_err(|e| MapError::other(format!("{e:#}")))?;
     let viewer = db
         .get_actor(actor_id)

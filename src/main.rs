@@ -937,6 +937,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if matches!(cli.command, Commands::Map { .. } | Commands::Tidy { .. }) {
+        return run_readonly_local(&cli.db, &cli.actor, cli.json, cli.command);
+    }
+
     let db = Database::open(&cli.db)?;
     db.ensure_actor(&cli.actor, "human", &cli.actor)?;
     let actor = db
@@ -1902,6 +1906,25 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Map { .. } | Commands::Tidy { .. } => {
+            unreachable!("map/tidy are dispatched read-only before Database::open")
+        }
+        Commands::Mcp | Commands::Serve { .. } | Commands::Watch { .. } => unreachable!(),
+    }
+
+    Ok(())
+}
+
+/// E12a: `map` and `tidy scan` in local mode. They only ever open the database read-only and are
+/// dispatched BEFORE `Database::open` / `ensure_actor` (which create the file, migrate the schema
+/// and write actor rows plus bar/calendar snapshots next to it) — contract §4.1, C1.
+fn run_readonly_local(
+    db_path: &std::path::Path,
+    actor: &str,
+    json: bool,
+    command: Commands,
+) -> Result<()> {
+    match command {
         Commands::Map {
             task,
             full,
@@ -1916,9 +1939,9 @@ async fn main() -> Result<()> {
                 kanban_db,
                 vault_dir,
             };
-            match koherent::cardmap::run_local(&cli.db, &cli.actor, &opts) {
+            match koherent::cardmap::run_local(db_path, actor, &opts) {
                 Ok(out) => {
-                    if cli.json {
+                    if json {
                         println!("{}", serde_json::to_string_pretty(&out.json)?);
                     } else {
                         print!("{}", out.markdown);
@@ -1946,7 +1969,7 @@ async fn main() -> Result<()> {
                     out,
                     kanban_db,
                 };
-                match koherent::tidy::run_scan(&cli.db, &opts) {
+                match koherent::tidy::run_scan(db_path, &opts) {
                     Ok(text) => print!("{text}"),
                     Err(e) => {
                         eprintln!("koherent: {e}");
@@ -1955,9 +1978,8 @@ async fn main() -> Result<()> {
                 }
             }
         },
-        Commands::Mcp | Commands::Serve { .. } | Commands::Watch { .. } => unreachable!(),
+        _ => unreachable!("run_readonly_local only handles map/tidy"),
     }
-
     Ok(())
 }
 
