@@ -2190,6 +2190,10 @@ async fn crm_unlink_deal_contact_handler(
 // E14 — Koherent Ledger & Finance Handlers
 // ============================================================================
 
+fn fin_non_empty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
 #[derive(Deserialize)]
 struct FinBooksQuery {
     org_id: Option<String>,
@@ -2202,7 +2206,7 @@ async fn fin_list_books_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
-    let books = db.fin_list_books(&actor, q.org_id.as_deref())?;
+    let books = db.fin_list_books(&actor, fin_non_empty(q.org_id.as_deref()))?;
     Ok(Json(serde_json::json!({ "books": books })))
 }
 
@@ -2312,8 +2316,8 @@ async fn fin_list_vouchers_handler(
     let vouchers = db.fin_list_vouchers(
         &actor,
         &book_id,
-        q.fiscal_year_id.as_deref(),
-        q.status.as_deref(),
+        fin_non_empty(q.fiscal_year_id.as_deref()),
+        fin_non_empty(q.status.as_deref()),
         q.limit.unwrap_or(200),
     )?;
     Ok(Json(serde_json::json!({ "vouchers": vouchers })))
@@ -2448,8 +2452,8 @@ async fn fin_list_bank_txs_handler(
     let transactions = db.fin_list_bank_transactions(
         &actor,
         &book_id,
-        q.status.as_deref(),
-        q.bank_account_id.as_deref(),
+        fin_non_empty(q.status.as_deref()),
+        fin_non_empty(q.bank_account_id.as_deref()),
         q.limit.unwrap_or(500),
     )?;
     Ok(Json(serde_json::json!({ "transactions": transactions })))
@@ -2486,9 +2490,9 @@ async fn fin_list_receipts_handler(
     let items = db.fin_list_receipt_items(
         &actor,
         &book_id,
-        q.budget_period.as_deref(),
-        q.store.as_deref(),
-        q.category.as_deref(),
+        fin_non_empty(q.budget_period.as_deref()),
+        fin_non_empty(q.store.as_deref()),
+        fin_non_empty(q.category.as_deref()),
         q.limit.unwrap_or(1000),
     )?;
     Ok(Json(serde_json::json!({ "items": items })))
@@ -2536,7 +2540,12 @@ async fn fin_list_time_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
-    let entries = db.fin_list_time_entries(&actor, &book_id, q.org_id.as_deref(), q.status.as_deref())?;
+    let entries = db.fin_list_time_entries(
+        &actor,
+        &book_id,
+        fin_non_empty(q.org_id.as_deref()),
+        fin_non_empty(q.status.as_deref()),
+    )?;
     Ok(Json(serde_json::json!({ "entries": entries })))
 }
 
@@ -2570,8 +2579,8 @@ async fn fin_list_invoices_handler(
     let invoices = db.fin_list_invoices(
         &actor,
         &book_id,
-        q.direction.as_deref(),
-        q.status.as_deref(),
+        fin_non_empty(q.direction.as_deref()),
+        fin_non_empty(q.status.as_deref()),
     )?;
     Ok(Json(serde_json::json!({ "invoices": invoices })))
 }
@@ -2642,7 +2651,7 @@ async fn fin_report_handler(
     let report = db.fin_report(
         &actor,
         &book_id,
-        q.fiscal_year_id.as_deref(),
+        fin_non_empty(q.fiscal_year_id.as_deref()),
         q.include_drafts.unwrap_or(false),
     )?;
     Ok(Json(serde_json::json!({ "report": report })))
@@ -2659,7 +2668,7 @@ async fn fin_export_sie4e_handler(
     let bytes = db.fin_export_sie4e_pc8(
         &actor,
         &book_id,
-        q.fiscal_year_id.as_deref(),
+        fin_non_empty(q.fiscal_year_id.as_deref()),
         q.include_drafts.unwrap_or(false),
     )?;
     let filename = format!("{book_id}.se");
