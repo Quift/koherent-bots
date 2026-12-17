@@ -290,7 +290,29 @@ fn ai_native_crm_mass_create_dispatch_artifacts_and_tenant_fence() {
     let facets = db.crm_account_facets(&pe, Some("publierai")).unwrap();
     assert!(facets.tags.iter().any(|(t, n)| t == "vita-flackar" && *n == 1));
 
-    // 13. MCP tool call roundtrip
+    // 13. M:N deal_contacts: link an external connector/referral from another org + unlink
+    let ext_contact = db
+        .crm_upsert_contact(
+            &pe,
+            NewCrmContact {
+                org_id: "koherent".into(),
+                name: "Alexander Connector".into(),
+                role: "CEO".into(),
+                email: "alex@publix.io".into(),
+                relation: "partner".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let dcs = db
+        .crm_link_deal_contact(&pe, &d1.id, &ext_contact.id, "connector", false, "Intro via PubliX")
+        .unwrap();
+    assert_eq!(dcs.len(), 2); // primary c1 + external connector
+    assert!(dcs.iter().any(|dc| dc.contact_id == ext_contact.id && dc.deal_role == "connector"));
+    let dcs_after = db.crm_unlink_deal_contact(&pe, &d1.id, &ext_contact.id).unwrap();
+    assert_eq!(dcs_after.len(), 1);
+
+    // 14. MCP tool call roundtrip
     let mcp_req = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 42,

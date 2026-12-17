@@ -1106,13 +1106,66 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
               <h3 style="margin-top:12px;">Manus / Deal-kontext</h3>
               <pre style="white-space:pre-wrap;font-family:var(--font);font-size:12px;background:var(--panel);border:1px solid var(--border);border-radius:4px;padding:10px;margin:0;max-height:240px;overflow-y:auto;">${esc(d.summary_md)}</pre>
             ` : ''}
-            <h3 style="margin-top:12px;">Kontakter (${res.detail.contacts.length})</h3>
-            ${res.detail.contacts.map(c => `
-              <div style="font-size:12px;padding:4px 0;border-bottom:1px solid var(--border);">
-                <strong>${esc(c.name)}</strong> (${esc(c.role)}) — ${esc(c.email)} ${esc(c.phone)}
-                <span class="pill" style="font-size:10px;">${esc(c.contact_quality || c.relation)}</span>
-              </div>
-            `).join("") || '<div style="font-size:12px;color:var(--muted);">Inga kontakter ännu.</div>'}
+            <h3 style="margin-top:12px;">Personer i affären (${(res.detail.deal_contacts || []).length})</h3>
+            ${(res.detail.deal_contacts || []).map(dc => {
+              const c = dc.contact;
+              const ext = (c.account_id && c.account_id !== a.id && dc.contact_account_name)
+                ? ` <span class="pill warn" style="font-size:10px;">från ${esc(dc.contact_account_name)}</span>` : '';
+              return `
+                <div style="font-size:12px;padding:5px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                  <div>
+                    ${dc.is_primary ? '<span style="color:var(--ok);">★</span> ' : ''}<strong>${esc(c.name)}</strong>
+                    <span class="pill accent" style="font-size:10px;padding:0 5px;">${esc(dc.deal_role)}</span>${ext}
+                    <div style="color:var(--muted);font-size:11px;">
+                      ${esc(c.role || '')}${c.email ? ` · <a href="mailto:${esc(c.email)}" style="color:var(--accent);">${esc(c.email)}</a>` : ''}${c.phone ? ` · <a href="tel:${esc(c.phone)}" style="color:var(--accent);">${esc(c.phone)}</a>` : ''}
+                    </div>
+                  </div>
+                  <button style="padding:2px 6px;font-size:11px;" title="Ta bort koppling från deal" onclick="unlinkDealContact('${esc(d.id)}','${esc(c.id)}')">×</button>
+                </div>
+              `;
+            }).join("") || '<div style="font-size:12px;color:var(--muted);">Inga personer kopplade till dealen ännu.</div>'}
+
+            ${(() => {
+              const linkedIds = new Set((res.detail.deal_contacts || []).map(x => x.contact_id));
+              const others = (res.detail.contacts || []).filter(c => !linkedIds.has(c.id));
+              if (!others.length) return '';
+              return `<div style="margin-top:8px;font-size:11px;color:var(--muted);">Övriga på organisationen:</div>` +
+                others.map(c => `
+                  <div style="font-size:12px;padding:3px 0;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                    <span>${esc(c.name)} (${esc(c.role || '-')}) ${esc(c.email)}</span>
+                    <button style="padding:2px 6px;font-size:11px;" onclick="linkExistingDealContact('${esc(d.id)}','${esc(c.id)}','stakeholder',false)">+ Koppla</button>
+                  </div>
+                `).join("");
+            })()}
+
+            <form onsubmit="submitNewDealContact(event,'${esc(d.id)}')" class="row-form" style="margin-top:8px;">
+              <input id="dcName" type="text" placeholder="Ny kontakt: namn..." style="min-width:120px;" required>
+              <input id="dcRole" type="text" placeholder="Titel (t.ex. VD)" style="min-width:100px;">
+              <input id="dcEmail" type="email" placeholder="E-post" style="min-width:130px;">
+              <input id="dcPhone" type="text" placeholder="Telefon" style="min-width:100px;">
+              <select id="dcDealRole" style="width:auto;">
+                <option value="decision_maker">decision_maker</option>
+                <option value="champion">champion</option>
+                <option value="stakeholder" selected>stakeholder</option>
+                <option value="technical">technical</option>
+                <option value="billing">billing</option>
+                <option value="connector">connector</option>
+                <option value="referral">referral</option>
+              </select>
+              <button type="submit">+ Skapa &amp; koppla</button>
+            </form>
+
+            <div class="row-form" style="margin-top:6px;">
+              <input id="dcSearchInput" type="search" placeholder="Sök befintlig person (t.ex. referral / extern connector)..." oninput="searchContactsForDeal('${esc(d.id)}')">
+              <select id="dcLinkRole" style="width:auto;">
+                <option value="referral">referral</option>
+                <option value="connector">connector</option>
+                <option value="champion">champion</option>
+                <option value="decision_maker">decision_maker</option>
+                <option value="stakeholder">stakeholder</option>
+              </select>
+            </div>
+            <div id="dcSearchResults" style="font-size:12px;margin-top:4px;"></div>
             <h3 style="margin-top:12px;">Artefakter (${d.artifacts.length})</h3>
             ${d.artifacts.map(ar => `
               <div style="font-size:12px;padding:4px 0;border-bottom:1px solid var(--border);">
@@ -1189,6 +1242,55 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         })
       });
       await openDealDetail(dealId);
+    }
+
+    async function linkExistingDealContact(dealId, contactId, dealRole, isPrimary) {
+      await api(`/api/v1/crm/deals/${encodeURIComponent(dealId)}/contacts`, {
+        method: "POST",
+        body: JSON.stringify({ contact_id: contactId, deal_role: dealRole, is_primary: !!isPrimary })
+      });
+      await openDealDetail(dealId);
+      await refreshAll();
+    }
+
+    async function unlinkDealContact(dealId, contactId) {
+      await api(`/api/v1/crm/deals/${encodeURIComponent(dealId)}/contacts/${encodeURIComponent(contactId)}/unlink`, {
+        method: "POST",
+        body: JSON.stringify({})
+      });
+      await openDealDetail(dealId);
+      await refreshAll();
+    }
+
+    async function submitNewDealContact(ev, dealId) {
+      ev.preventDefault();
+      await api(`/api/v1/crm/deals/${encodeURIComponent(dealId)}/contacts`, {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("dcName").value.trim(),
+          role: document.getElementById("dcRole").value.trim(),
+          email: document.getElementById("dcEmail").value.trim(),
+          phone: document.getElementById("dcPhone").value.trim(),
+          deal_role: document.getElementById("dcDealRole").value,
+          is_primary: false
+        })
+      });
+      await openDealDetail(dealId);
+      await refreshAll();
+    }
+
+    async function searchContactsForDeal(dealId) {
+      const q = (document.getElementById("dcSearchInput")?.value || "").trim();
+      const box = document.getElementById("dcSearchResults");
+      if (q.length < 2) { box.innerHTML = ""; return; }
+      const res = await api(`/api/v1/crm/contacts?q=${encodeURIComponent(q)}&limit=8`);
+      const role = document.getElementById("dcLinkRole")?.value || "referral";
+      box.innerHTML = (res.contacts || []).map(c => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:3px 0;border-bottom:1px solid var(--border);">
+          <span><strong>${esc(c.name)}</strong> (${esc(c.role || c.org_id)}) ${esc(c.email)}</span>
+          <button style="padding:2px 6px;font-size:11px;" onclick="linkExistingDealContact('${esc(dealId)}','${esc(c.id)}','${esc(role)}',false)">+ Koppla som ${esc(role)}</button>
+        </div>
+      `).join("") || '<span style="color:var(--muted);">Ingen träff</span>';
     }
 
     async function setNow(id) { await api(`/api/v1/cases/${encodeURIComponent(id)}/now`, { method: "POST" }); await refreshAll(); }

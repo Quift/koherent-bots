@@ -1065,6 +1065,23 @@ enum CrmDealCommands {
         #[arg(long, default_value = "")]
         detail: String,
     },
+    /// Link a person (same org or external connector/referral) to a deal with a buying role
+    ContactLink {
+        deal_id: String,
+        contact_id: String,
+        /// decision_maker | champion | stakeholder | technical | billing | connector | referral
+        #[arg(long, default_value = "stakeholder")]
+        role: String,
+        #[arg(long)]
+        primary: bool,
+        #[arg(long, default_value = "")]
+        notes: String,
+    },
+    /// Unlink a person from a deal
+    ContactUnlink {
+        deal_id: String,
+        contact_id: String,
+    },
 }
 
 /// Client mode: an explicitly requested actor must be the one the token belongs to.
@@ -3541,6 +3558,22 @@ fn run_crm_local(
                     println!("Logged #{} [{}]: {}", it.id, it.kind, it.summary);
                 }
             }
+            CrmDealCommands::ContactLink { deal_id, contact_id, role, primary, notes } => {
+                let list = db.crm_link_deal_contact(actor, &deal_id, &contact_id, &role, primary, &notes)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    println!("Linked {} to {} as {} ({} total deal contacts)", contact_id, deal_id, role, list.len());
+                }
+            }
+            CrmDealCommands::ContactUnlink { deal_id, contact_id } => {
+                let list = db.crm_unlink_deal_contact(actor, &deal_id, &contact_id)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    println!("Unlinked {} from {} ({} remaining)", contact_id, deal_id, list.len());
+                }
+            }
         },
     }
     Ok(())
@@ -3898,6 +3931,33 @@ fn run_crm_remote(
                     println!("{}", serde_json::to_string_pretty(&it)?);
                 } else {
                     println!("Logged #{} [{}]: {}", it.id, it.kind, it.summary);
+                }
+            }
+            CrmDealCommands::ContactLink { deal_id, contact_id, role, primary, notes } => {
+                let body = json!({
+                    "contact_id": contact_id,
+                    "deal_role": role,
+                    "is_primary": primary,
+                    "notes": notes,
+                });
+                let v = cfg.post(&format!("/api/v1/crm/deals/{}/contacts", seg(&deal_id)), &body)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    let n = v.get("deal_contacts").and_then(|a| a.as_array()).map_or(0, |a| a.len());
+                    println!("Linked {} to {} as {} ({} total deal contacts)", contact_id, deal_id, role, n);
+                }
+            }
+            CrmDealCommands::ContactUnlink { deal_id, contact_id } => {
+                let v = cfg.post(
+                    &format!("/api/v1/crm/deals/{}/contacts/{}/unlink", seg(&deal_id), seg(&contact_id)),
+                    &json!({}),
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    let n = v.get("deal_contacts").and_then(|a| a.as_array()).map_or(0, |a| a.len());
+                    println!("Unlinked {} from {} ({} remaining)", contact_id, deal_id, n);
                 }
             }
         },

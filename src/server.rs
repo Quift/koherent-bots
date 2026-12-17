@@ -255,6 +255,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/crm/deals/{id}", get(crm_get_deal_detail_handler))
         .route("/api/v1/crm/deals/{id}/move", post(crm_move_deal_handler))
         .route("/api/v1/crm/deals/{id}/attach", post(crm_attach_artifact_handler))
+        .route(
+            "/api/v1/crm/deals/{id}/contacts",
+            post(crm_link_or_create_deal_contact_handler),
+        )
+        .route(
+            "/api/v1/crm/deals/{id}/contacts/{contact_id}/unlink",
+            post(crm_unlink_deal_contact_handler),
+        )
         .route("/api/v1/crm/interactions", post(crm_log_interaction_handler))
         .route("/api/v1/tasks/{id}/toggle", post(toggle_task_handler))
         .route(
@@ -2007,4 +2015,84 @@ async fn crm_log_interaction_handler(
     let actor = authenticate(&state, &db, &headers, None)?;
     let interaction = db.crm_log_interaction(&actor, req)?;
     Ok(Json(serde_json::json!({ "ok": true, "interaction": interaction })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CrmDealContactReq {
+    /// Link an existing contact by ID; if omitted, creates a new contact on the deal's account.
+    contact_id: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    phone: String,
+    #[serde(default)]
+    contact_quality: String,
+    #[serde(default)]
+    source_url: String,
+    #[serde(default = "default_deal_role")]
+    deal_role: String,
+    #[serde(default)]
+    is_primary: bool,
+    #[serde(default)]
+    notes: String,
+}
+
+fn default_deal_role() -> String {
+    "stakeholder".to_string()
+}
+
+async fn crm_link_or_create_deal_contact_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CrmDealContactReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let contact_id = match req.contact_id.filter(|s| !s.trim().is_empty()) {
+        Some(cid) => cid,
+        None => {
+            let deal = db.crm_get_deal(&actor, &id)?;
+            let created = db.crm_upsert_contact(
+                &actor,
+                crate::crm::NewCrmContact {
+                    org_id: deal.org_id,
+                    account_id: Some(deal.account_id),
+                    name: req.name,
+                    role: req.role,
+                    email: req.email,
+                    phone: req.phone,
+                    contact_quality: req.contact_quality,
+                    source_url: req.source_url,
+                    relation: "prospect".to_string(),
+                    ..Default::default()
+                },
+            )?;
+            created.id
+        }
+    };
+    let deal_contacts = db.crm_link_deal_contact(
+        &actor,
+        &id,
+        &contact_id,
+        &req.deal_role,
+        req.is_primary,
+        &req.notes,
+    )?;
+    Ok(Json(serde_json::json!({ "ok": true, "deal_contacts": deal_contacts })))
+}
+
+async fn crm_unlink_deal_contact_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((id, contact_id)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let deal_contacts = db.crm_unlink_deal_contact(&actor, &id, &contact_id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "deal_contacts": deal_contacts })))
 }

@@ -125,12 +125,23 @@ CREATE TABLE IF NOT EXISTS crm_interactions (
     created_at          TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS crm_deal_contacts (
+    deal_id             TEXT NOT NULL REFERENCES crm_deals(id) ON DELETE CASCADE,
+    contact_id          TEXT NOT NULL REFERENCES crm_contacts(id) ON DELETE CASCADE,
+    deal_role           TEXT NOT NULL DEFAULT 'stakeholder' CHECK(deal_role IN ('decision_maker','champion','stakeholder','technical','billing','connector','referral')),
+    is_primary          INTEGER NOT NULL DEFAULT 0,
+    notes               TEXT NOT NULL DEFAULT '',
+    created_at          TEXT NOT NULL,
+    PRIMARY KEY (deal_id, contact_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_crm_accounts_filter ON crm_accounts(org_id, segment, country, tier);
 CREATE INDEX IF NOT EXISTS idx_crm_contacts_account ON crm_contacts(account_id);
 CREATE INDEX IF NOT EXISTS idx_crm_contacts_org ON crm_contacts(org_id);
 CREATE INDEX IF NOT EXISTS idx_crm_stages_pipe ON crm_stages(pipeline_id, position);
 CREATE INDEX IF NOT EXISTS idx_crm_deals_pipe_stage ON crm_deals(pipeline_id, stage_id);
 CREATE INDEX IF NOT EXISTS idx_crm_deals_org ON crm_deals(org_id, status);
+CREATE INDEX IF NOT EXISTS idx_crm_deal_contacts_contact ON crm_deal_contacts(contact_id);
 CREATE INDEX IF NOT EXISTS idx_crm_interactions_deal ON crm_interactions(deal_id, created_at);
 ";
 
@@ -462,6 +473,19 @@ pub struct CrmPipelineBoard {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrmDealContact {
+    pub deal_id: String,
+    pub contact_id: String,
+    pub deal_role: String,
+    pub is_primary: bool,
+    pub notes: String,
+    pub created_at: String,
+    pub contact: CrmContact,
+    #[serde(default)]
+    pub contact_account_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrmDealDetail {
     pub deal: CrmDeal,
     pub pipeline: CrmPipeline,
@@ -469,6 +493,8 @@ pub struct CrmDealDetail {
     pub stages: Vec<CrmStage>,
     pub account: CrmAccount,
     pub contacts: Vec<CrmContact>,
+    #[serde(default)]
+    pub deal_contacts: Vec<CrmDealContact>,
     pub interactions: Vec<CrmInteraction>,
 }
 
@@ -1412,6 +1438,14 @@ impl Database {
                 ],
             )?;
 
+            if let Some(ref pcid) = primary_contact_id {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO crm_deal_contacts (deal_id, contact_id, deal_role, is_primary, notes, created_at)
+                     VALUES (?1, ?2, 'decision_maker', 1, '', ?3)",
+                    params![deal_id, pcid, ts],
+                )?;
+            }
+
             self.conn.execute(
                 "INSERT INTO crm_interactions
                     (org_id, deal_id, account_id, contact_id, actor_id, kind, summary, detail_md, created_at)
@@ -1567,6 +1601,7 @@ impl Database {
         let account = self.crm_get_account(viewer, &deal.account_id)?;
         let contacts =
             self.crm_list_contacts(viewer, Some(&deal.org_id), Some(&deal.account_id), None, None)?;
+        let deal_contacts = self.crm_list_deal_contacts(viewer, deal_id)?;
         let interactions = self.crm_list_interactions(viewer, Some(deal_id), None, Some(100))?;
         Ok(CrmDealDetail {
             deal,
@@ -1575,8 +1610,155 @@ impl Database {
             stages,
             account,
             contacts,
+            deal_contacts,
             interactions,
         })
+    }
+
+    pub fn crm_list_deal_contacts(
+        &self,
+        viewer: &Actor,
+        deal_id: &str,
+    ) -> Result<Vec<CrmDealContact>> {
+        let _ = self.crm_get_deal(viewer, deal_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT dc.deal_id, dc.contact_id, dc.deal_role, dc.is_primary, dc.notes, dc.created_at,
+                    c.id, c.org_id, c.account_id, c.name, c.role, c.email, c.phone, c.linkedin_url,
+                    c.contact_quality, c.source_url, c.relation, c.cadence_days, c.last_contacted_at,
+                    c.notes_md, c.created_at, c.updated_at,
+                    a.name
+             FROM crm_deal_contacts dc
+             JOIN crm_contacts c ON c.id = dc.contact_id
+             LEFT JOIN crm_accounts a ON a.id = c.account_id
+             WHERE dc.deal_id = ?1
+             ORDER BY dc.is_primary DESC, dc.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![deal_id], |r| {
+                let is_p: i64 = r.get(3)?;
+                Ok(CrmDealContact {
+                    deal_id: r.get(0)?,
+                    contact_id: r.get(1)?,
+                    deal_role: r.get(2)?,
+                    is_primary: is_p != 0,
+                    notes: r.get(4)?,
+                    created_at: r.get(5)?,
+                    contact: CrmContact {
+                        id: r.get(6)?,
+                        org_id: r.get(7)?,
+                        account_id: r.get(8)?,
+                        name: r.get(9)?,
+                        role: r.get(10)?,
+                        email: r.get(11)?,
+                        phone: r.get(12)?,
+                        linkedin_url: r.get(13)?,
+                        contact_quality: r.get(14)?,
+                        source_url: r.get(15)?,
+                        relation: r.get(16)?,
+                        cadence_days: r.get(17)?,
+                        last_contacted_at: r.get(18)?,
+                        notes_md: r.get(19)?,
+                        created_at: r.get(20)?,
+                        updated_at: r.get(21)?,
+                    },
+                    contact_account_name: r.get(22)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Link an existing contact (from the same account OR an external org, e.g. referral/connector) to a deal.
+    pub fn crm_link_deal_contact(
+        &self,
+        actor: &Actor,
+        deal_id: &str,
+        contact_id: &str,
+        deal_role: &str,
+        is_primary: bool,
+        notes: &str,
+    ) -> Result<Vec<CrmDealContact>> {
+        let deal = self.crm_get_deal(actor, deal_id)?;
+        let contact_org: String = self
+            .conn
+            .query_row(
+                "SELECT org_id FROM crm_contacts WHERE id = ?1",
+                params![contact_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("crm contact '{}' not found", contact_id))?;
+        self.ensure_crm_org_visible(actor, &contact_org)?;
+
+        let role = match deal_role.trim() {
+            "" => "stakeholder",
+            r @ ("decision_maker" | "champion" | "stakeholder" | "technical" | "billing"
+            | "connector" | "referral") => r,
+            other => bail!("invalid deal_role '{}'", other),
+        };
+        let ts = now_iso();
+        if is_primary {
+            self.conn.execute(
+                "UPDATE crm_deal_contacts SET is_primary = 0 WHERE deal_id = ?1",
+                params![deal.id],
+            )?;
+            self.conn.execute(
+                "UPDATE crm_deals SET primary_contact_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![contact_id, ts, deal.id],
+            )?;
+        }
+        self.conn.execute(
+            "INSERT INTO crm_deal_contacts (deal_id, contact_id, deal_role, is_primary, notes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(deal_id, contact_id) DO UPDATE SET
+                deal_role = excluded.deal_role,
+                is_primary = CASE WHEN excluded.is_primary = 1 THEN 1 ELSE crm_deal_contacts.is_primary END,
+                notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE crm_deal_contacts.notes END",
+            params![
+                deal.id,
+                contact_id,
+                role,
+                if is_primary { 1 } else { 0 },
+                notes.trim(),
+                ts,
+            ],
+        )?;
+        // If deal had no primary_contact_id yet, set it.
+        if deal.primary_contact_id.is_none() {
+            self.conn.execute(
+                "UPDATE crm_deals SET primary_contact_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![contact_id, ts, deal.id],
+            )?;
+        }
+        self.crm_list_deal_contacts(actor, &deal.id)
+    }
+
+    pub fn crm_unlink_deal_contact(
+        &self,
+        actor: &Actor,
+        deal_id: &str,
+        contact_id: &str,
+    ) -> Result<Vec<CrmDealContact>> {
+        let deal = self.crm_get_deal(actor, deal_id)?;
+        self.conn.execute(
+            "DELETE FROM crm_deal_contacts WHERE deal_id = ?1 AND contact_id = ?2",
+            params![deal.id, contact_id],
+        )?;
+        if deal.primary_contact_id.as_deref() == Some(contact_id) {
+            let next_pc: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT contact_id FROM crm_deal_contacts WHERE deal_id = ?1 ORDER BY is_primary DESC, created_at ASC LIMIT 1",
+                    params![deal.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            self.conn.execute(
+                "UPDATE crm_deals SET primary_contact_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![next_pc, now_iso(), deal.id],
+            )?;
+        }
+        self.crm_list_deal_contacts(actor, &deal.id)
     }
 
     /// Move a deal to another stage in its pipeline, optionally dispatching a linked Koherent case.
