@@ -143,6 +143,86 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       display: grid;
       gap: 16px;
     }
+    main.wide-main { max-width: 1680px; }
+    .crm-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .crm-toolbar select, .crm-toolbar input { width: auto; min-width: 150px; }
+    .crm-board {
+      display: flex;
+      gap: 12px;
+      overflow-x: auto;
+      padding-bottom: 10px;
+      align-items: flex-start;
+    }
+    .crm-col {
+      min-width: 265px;
+      max-width: 285px;
+      flex: 0 0 270px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .crm-col.drag-over {
+      border-color: var(--accent);
+      background: var(--panel-hover);
+    }
+    .crm-col-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+    .crm-deal-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 9px;
+      cursor: grab;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .crm-deal-card:hover { border-color: var(--accent); }
+    .crm-deal-card.tier-A { border-left: 3px solid var(--ok); }
+    .crm-deal-card.tier-B { border-left: 3px solid var(--accent); }
+    .crm-deal-card.tier-C { border-left: 3px solid var(--muted); }
+    .crm-subbox {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .crm-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      margin-top: 8px;
+    }
+    .crm-table th, .crm-table td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    .crm-table th { color: var(--muted); font-weight: 600; }
+    .crm-detail-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    @media (max-width: 900px) { .crm-detail-grid { grid-template-columns: 1fr; } }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -292,6 +372,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <div class="tabs">
       <button id="tabCases" class="active" onclick="switchTab('cases')">Active Cases</button>
       <button id="tabHermes" onclick="switchTab('hermes')">Hermes Queue</button>
+      <button id="tabCrm" onclick="switchTab('crm')">AI Sales &amp; CRM Pipes</button>
       <button id="tabProjects" onclick="switchTab('projects')">Projects &amp; NAS Tiering</button>
       <button id="tabDocs" onclick="switchTab('docs')">OODA Document Manifest</button>
     </div>
@@ -302,6 +383,91 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <input id="caseFilterInput" type="search" placeholder="Filter cases (/)" oninput="renderCases()" style="max-width:260px;">
       </div>
       <div id="casesList"></div>
+    </section>
+
+    <section id="panelCrm" class="card hidden">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <h2 style="margin:0;">AI-Native Sales &amp; CRM Pipelines</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button onclick="toggleCrmPanel('newPipe')">+ Ny Pipe</button>
+          <button class="primary" onclick="toggleCrmPanel('universe')">+ Mass-skapa Deals (Universe)</button>
+        </div>
+      </div>
+
+      <div class="crm-toolbar">
+        <select id="crmPipeSelect" onchange="selectCrmPipe(this.value)"></select>
+        <span id="crmPipeMeta" class="pill"></span>
+      </div>
+
+      <div id="crmNewPipeBox" class="crm-subbox hidden">
+        <h3>Skapa ny AI-Native Pipeline</h3>
+        <form onsubmit="submitNewPipe(event)" class="row-form">
+          <select id="newPipeOrg" style="width:auto;"></select>
+          <input id="newPipeName" type="text" placeholder="Namn, t.ex. Publierai Lokalpress SE" required>
+          <select id="newPipePreset" style="width:auto;">
+            <option value="ai-native-b2b">Preset: AI-Native B2B (Kontaktjakt → Research → Gåva → Gate → Skickad)</option>
+            <option value="podcast">Preset: Podcast-tourné (Avsnitt → Kontakt → Pitch → Gate → Inspelning)</option>
+            <option value="investor">Preset: Investerare &amp; Partners (Tes → PDF-dragning → Gate → Möte)</option>
+            <option value="consulting">Preset: Konsult (Data-research → Offert → Gate → Uppdrag)</option>
+          </select>
+          <button type="submit" class="primary">Skapa Pipe</button>
+          <button type="button" onclick="toggleCrmPanel('none')">Stäng</button>
+        </form>
+      </div>
+
+      <div id="crmUniverseBox" class="crm-subbox hidden">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h3 style="margin:0;">Universe — Filtrera target orgs &amp; mass-skapa deals</h3>
+          <button type="button" onclick="toggleCrmPanel('none')">Stäng</button>
+        </div>
+        <div class="crm-toolbar" style="margin-top:8px;">
+          <select id="uOrg" onchange="loadUniverseFacetsAndList()"></select>
+          <select id="uSegment" onchange="loadUniverseList()"><option value="">Alla segment</option></select>
+          <select id="uCountry" onchange="loadUniverseList()"><option value="">Alla länder</option></select>
+          <select id="uTier" onchange="loadUniverseList()">
+            <option value="">Alla tiers</option>
+            <option value="A">Tier A</option>
+            <option value="B">Tier B</option>
+            <option value="C">Tier C</option>
+          </select>
+          <input id="uQuery" type="search" placeholder="Sök bolag / varför nu..." oninput="loadUniverseList()">
+          <select id="uLimit" onchange="loadUniverseList()" style="min-width:90px;">
+            <option value="25">Visa 25</option>
+            <option value="50" selected>Visa 50</option>
+            <option value="150">Visa 150</option>
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;">
+            <input id="uExcludeInPipe" type="checkbox" checked onchange="loadUniverseList()" style="width:auto;">
+            Dölj redan i pipen
+          </label>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+          <button type="button" onclick="toggleAllUniverse(true)">Markera alla</button>
+          <button type="button" onclick="toggleAllUniverse(false)">Avmarkera</button>
+          <button type="button" class="primary" onclick="batchCreateSelectedDeals()" id="uCreateBtn">Mass-skapa markerade deals</button>
+          <span id="uCountInfo" class="pill"></span>
+        </div>
+        <div style="max-height:320px;overflow-y:auto;">
+          <table class="crm-table">
+            <thead>
+              <tr>
+                <th style="width:28px;"></th>
+                <th>Tier</th>
+                <th>Organisation</th>
+                <th>Segment</th>
+                <th>Land</th>
+                <th>Kontakter</th>
+                <th>Varför nu / Signal</th>
+              </tr>
+            </thead>
+            <tbody id="uTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="crmBoard" class="crm-board"></div>
+
+      <div id="crmDealDetail" class="crm-subbox hidden" style="margin-top:14px;"></div>
     </section>
 
     <section id="panelProjects" class="card hidden">
@@ -320,7 +486,11 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
 
-    let state = { me: null, summary: null, cases: [], projects: [], docs: [], tab: "cases", sse: null };
+    let state = {
+      me: null, summary: null, cases: [], projects: [], docs: [], orgs: [],
+      crmPipes: [], crmPipeId: null, crmBoard: null, crmAccounts: [], crmSelected: new Set(), crmDealDetail: null,
+      tab: "cases", sse: null
+    };
 
     function esc(s) {
       const d = document.createElement("div");
@@ -373,16 +543,26 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     }
 
     async function refreshAll() {
-      const [summary, casesRes, projRes, docsRes] = await Promise.all([
+      const [summary, casesRes, projRes, docsRes, orgsRes, pipesRes] = await Promise.all([
         api("/api/v1/summary"),
         api("/api/v1/cases"),
         api("/api/v1/projects"),
-        api("/api/v1/documents")
+        api("/api/v1/documents"),
+        api("/api/v1/orgs"),
+        api("/api/v1/crm/pipelines")
       ]);
       state.summary = summary;
       state.cases = casesRes.cases || [];
       state.projects = projRes.projects || [];
       state.docs = docsRes.documents || [];
+      state.orgs = orgsRes.orgs || [];
+      state.crmPipes = pipesRes.pipelines || [];
+      if (!state.crmPipeId && state.crmPipes.length > 0) {
+        state.crmPipeId = state.crmPipes[0].id;
+      }
+      if (state.tab === "crm" && state.crmPipeId) {
+        await loadCrmBoard(state.crmPipeId);
+      }
       render();
     }
 
@@ -449,6 +629,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       renderCases();
       renderProjects();
       renderDocs();
+      renderCrmChrome();
+      if (state.tab === "crm") renderCrmBoard();
     }
 
     function renderCases() {
@@ -527,13 +709,352 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
     function switchTab(tab) {
       state.tab = tab;
-      ["Cases", "Hermes", "Projects", "Docs"].forEach(n => {
+      ["Cases", "Hermes", "Crm", "Projects", "Docs"].forEach(n => {
         document.getElementById("tab" + n).classList.toggle("active", n.toLowerCase() === tab);
       });
+      document.getElementById("appView").classList.toggle("wide-main", tab === "crm");
       document.getElementById("panelCases").classList.toggle("hidden", !(tab === "cases" || tab === "hermes"));
+      document.getElementById("panelCrm").classList.toggle("hidden", tab !== "crm");
       document.getElementById("panelProjects").classList.toggle("hidden", tab !== "projects");
       document.getElementById("panelDocs").classList.toggle("hidden", tab !== "docs");
       renderCases();
+      if (tab === "crm") {
+        renderCrmChrome();
+        if (state.crmPipeId) loadCrmBoard(state.crmPipeId);
+      }
+    }
+
+    // ---- E13 AI-Native Sales & CRM UI ----
+    function renderCrmChrome() {
+      const pipeSel = document.getElementById("crmPipeSelect");
+      if (state.crmPipes.length === 0) {
+        pipeSel.innerHTML = `<option value="">Inga pipes ännu — klicka "+ Ny Pipe"</option>`;
+      } else {
+        pipeSel.innerHTML = state.crmPipes.map(p =>
+          `<option value="${esc(p.id)}" ${p.id === state.crmPipeId ? "selected" : ""}>[${esc(p.org_id)}] ${esc(p.name)} (${p.deal_count})</option>`
+        ).join("");
+      }
+      const orgOpts = state.orgs.map(o => `<option value="${esc(o.id)}">${esc(o.id)} (${esc(o.kind)})</option>`).join("");
+      const newPipeOrg = document.getElementById("newPipeOrg");
+      if (newPipeOrg && !newPipeOrg.options.length) newPipeOrg.innerHTML = orgOpts;
+      const uOrg = document.getElementById("uOrg");
+      if (uOrg && !uOrg.options.length) {
+        uOrg.innerHTML = `<option value="">Alla orgs</option>` + orgOpts;
+      }
+    }
+
+    function toggleCrmPanel(which) {
+      document.getElementById("crmNewPipeBox").classList.toggle("hidden", which !== "newPipe");
+      document.getElementById("crmUniverseBox").classList.toggle("hidden", which !== "universe");
+      if (which === "universe") {
+        const curPipe = state.crmPipes.find(p => p.id === state.crmPipeId);
+        if (curPipe) document.getElementById("uOrg").value = curPipe.org_id;
+        loadUniverseFacetsAndList();
+      }
+    }
+
+    async function selectCrmPipe(pid) {
+      state.crmPipeId = pid || null;
+      state.crmDealDetail = null;
+      document.getElementById("crmDealDetail").classList.add("hidden");
+      if (pid) await loadCrmBoard(pid);
+    }
+
+    async function loadCrmBoard(pid) {
+      const res = await api(`/api/v1/crm/pipelines/${encodeURIComponent(pid)}`);
+      state.crmBoard = res.board;
+      renderCrmBoard();
+    }
+
+    function stageBadgeClass(kind) {
+      if (kind === "agent") return "accent";
+      if (kind === "gate") return "urgent";
+      if (kind === "won") return "ok";
+      if (kind === "outreach") return "warn";
+      return "";
+    }
+
+    function renderCrmBoard() {
+      const b = state.crmBoard;
+      const meta = document.getElementById("crmPipeMeta");
+      const wrap = document.getElementById("crmBoard");
+      if (!b) {
+        meta.textContent = "Ingen pipe vald";
+        wrap.innerHTML = `<div style="color:var(--muted);">Skapa eller välj en pipeline ovan.</div>`;
+        return;
+      }
+      meta.textContent = `Org: ${b.pipeline.org_id} · ${b.columns.length} steg · ${b.total_deals} deals`;
+      wrap.innerHTML = b.columns.map((col, idx) => {
+        const st = col.stage;
+        const nextSt = b.columns[idx + 1]?.stage;
+        const kindLabel = st.agent_profile ? `${st.stage_kind.toUpperCase()}:${st.agent_profile}` : st.stage_kind.toUpperCase();
+        const batchBtn = (nextSt && col.deals.length > 0)
+          ? `<button style="padding:3px 7px;font-size:11px;" title="Flytta alla ${col.deals.length} deals till ${esc(nextSt.name)}" onclick="batchMoveCol('${esc(st.id)}','${esc(nextSt.id)}')">→ Alla</button>`
+          : "";
+        return `
+          <div class="crm-col" ondragover="event.preventDefault();this.classList.add('drag-over')" ondragleave="this.classList.remove('drag-over')" ondrop="onDealDrop(event,'${esc(st.id)}')">
+            <div class="crm-col-head">
+              <div>
+                <div style="font-weight:700;font-size:13px;">${st.position}. ${esc(st.name)} <span style="color:var(--muted);">(${col.deals.length})</span></div>
+                <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">
+                  <span class="pill ${stageBadgeClass(st.stage_kind)}" style="font-size:10px;padding:1px 6px;">${esc(kindLabel)}</span>
+                  ${st.auto_create_case ? '<span class="pill" style="font-size:10px;padding:1px 6px;">auto-case</span>' : ''}
+                </div>
+              </div>
+              ${batchBtn}
+            </div>
+            ${col.deals.map(d => `
+              <div class="crm-deal-card tier-${esc(d.account_tier)}" draggable="true" ondragstart="event.dataTransfer.setData('text/plain','${esc(d.id)}')" onclick="openDealDetail('${esc(d.id)}')">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                  <strong style="font-size:13px;">${esc(d.title)}</strong>
+                  <span class="pill ${d.account_tier === 'A' ? 'ok' : ''}" style="font-size:10px;padding:1px 5px;">${esc(d.account_tier)}</span>
+                </div>
+                <div style="font-size:11px;color:var(--muted);">
+                  ${esc(d.account_segment)}${d.account_country ? ' · ' + esc(d.account_country) : ''}
+                </div>
+                <div style="font-size:11px;color:${d.primary_contact_name ? 'var(--fg)' : 'var(--warn)'};">
+                  ${d.primary_contact_name ? esc(d.primary_contact_name) + (d.primary_contact_email ? ' · ' + esc(d.primary_contact_email) : '') : 'Saknar kontakt'}
+                </div>
+                ${d.account_why_now ? `<div style="font-size:11px;color:var(--muted);line-height:1.35;">${esc(d.account_why_now.slice(0, 95))}${d.account_why_now.length > 95 ? '…' : ''}</div>` : ''}
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-top:3px;flex-wrap:wrap;">
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                    ${d.artifacts.length ? `<span class="pill ok" style="font-size:10px;padding:1px 5px;">📎 ${d.artifacts.length}</span>` : ''}
+                    ${d.active_case_id ? `<span class="pill ${d.active_case_state === 'blocked_on_human' ? 'urgent' : 'accent'}" style="font-size:10px;padding:1px 5px;">case:${esc(d.active_case_state || 'active')}</span>` : ''}
+                  </div>
+                  ${nextSt ? `<button style="padding:2px 7px;font-size:11px;" onclick="event.stopPropagation();moveDeal('${esc(d.id)}','${esc(nextSt.id)}')">→</button>` : ''}
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function submitNewPipe(ev) {
+      ev.preventDefault();
+      const res = await api("/api/v1/crm/pipelines", {
+        method: "POST",
+        body: JSON.stringify({
+          org_id: document.getElementById("newPipeOrg").value,
+          name: document.getElementById("newPipeName").value.trim(),
+          preset: document.getElementById("newPipePreset").value
+        })
+      });
+      document.getElementById("newPipeName").value = "";
+      state.crmPipeId = res.board.pipeline.id;
+      toggleCrmPanel("none");
+      await refreshAll();
+    }
+
+    async function loadUniverseFacetsAndList() {
+      const org = document.getElementById("uOrg").value;
+      const q = org ? `?org_id=${encodeURIComponent(org)}` : "";
+      const fRes = await api(`/api/v1/crm/accounts/facets${q}`);
+      const f = fRes.facets || { segments: [], countries: [] };
+      document.getElementById("uSegment").innerHTML = `<option value="">Alla segment</option>` +
+        f.segments.map(([s, n]) => `<option value="${esc(s)}">${esc(s)} (${n})</option>`).join("");
+      document.getElementById("uCountry").innerHTML = `<option value="">Alla länder</option>` +
+        f.countries.map(([c, n]) => `<option value="${esc(c)}">${esc(c)} (${n})</option>`).join("");
+      await loadUniverseList();
+    }
+
+    async function loadUniverseList() {
+      const params = new URLSearchParams();
+      const org = document.getElementById("uOrg").value;
+      const seg = document.getElementById("uSegment").value;
+      const country = document.getElementById("uCountry").value;
+      const tier = document.getElementById("uTier").value;
+      const q = document.getElementById("uQuery").value.trim();
+      const lim = document.getElementById("uLimit").value;
+      if (org) params.set("org_id", org);
+      if (seg) params.set("segment", seg);
+      if (country) params.set("country", country);
+      if (tier) params.set("tier", tier);
+      if (q) params.set("q", q);
+      if (lim) params.set("limit", lim);
+      if (document.getElementById("uExcludeInPipe").checked && state.crmPipeId) {
+        params.set("exclude_pipeline_id", state.crmPipeId);
+      }
+      const res = await api(`/api/v1/crm/accounts?${params.toString()}`);
+      state.crmAccounts = res.accounts || [];
+      state.crmSelected = new Set(state.crmAccounts.map(a => a.id));
+      renderUniverseTable();
+    }
+
+    function renderUniverseTable() {
+      document.getElementById("uCountInfo").textContent = `${state.crmSelected.size} / ${state.crmAccounts.length} markerade`;
+      document.getElementById("uCreateBtn").textContent = `Mass-skapa ${state.crmSelected.size} deals i vald pipe`;
+      document.getElementById("uTableBody").innerHTML = state.crmAccounts.map(a => `
+        <tr>
+          <td><input type="checkbox" ${state.crmSelected.has(a.id) ? "checked" : ""} onchange="toggleUniverseRow('${esc(a.id)}',this.checked)" style="width:auto;"></td>
+          <td><span class="pill ${a.tier === 'A' ? 'ok' : ''}">${esc(a.tier)}</span></td>
+          <td><strong>${esc(a.name)}</strong><div style="color:var(--muted);font-size:11px;">${esc(a.region || a.website)}</div></td>
+          <td>${esc(a.segment)}</td>
+          <td>${esc(a.country)}</td>
+          <td>${a.contact_count}</td>
+          <td style="color:var(--muted);">${esc((a.why_now || a.size_signal || '').slice(0, 120))}</td>
+        </tr>
+      `).join("");
+    }
+
+    function toggleUniverseRow(id, checked) {
+      if (checked) state.crmSelected.add(id); else state.crmSelected.delete(id);
+      document.getElementById("uCountInfo").textContent = `${state.crmSelected.size} / ${state.crmAccounts.length} markerade`;
+      document.getElementById("uCreateBtn").textContent = `Mass-skapa ${state.crmSelected.size} deals i vald pipe`;
+    }
+
+    function toggleAllUniverse(on) {
+      state.crmSelected = on ? new Set(state.crmAccounts.map(a => a.id)) : new Set();
+      renderUniverseTable();
+    }
+
+    async function batchCreateSelectedDeals() {
+      if (!state.crmPipeId) { alert("Välj eller skapa en pipeline först."); return; }
+      const ids = Array.from(state.crmSelected);
+      if (ids.length === 0) return;
+      await api("/api/v1/crm/deals/batch", {
+        method: "POST",
+        body: JSON.stringify({ pipeline_id: state.crmPipeId, account_ids: ids })
+      });
+      await loadUniverseList();
+      await refreshAll();
+    }
+
+    async function onDealDrop(ev, stageId) {
+      ev.preventDefault();
+      ev.currentTarget.classList.remove("drag-over");
+      const dealId = ev.dataTransfer.getData("text/plain");
+      if (dealId) await moveDeal(dealId, stageId);
+    }
+
+    async function moveDeal(dealId, stageId, dispatch) {
+      await api(`/api/v1/crm/deals/${encodeURIComponent(dealId)}/move`, {
+        method: "POST",
+        body: JSON.stringify({ stage_id: stageId, dispatch: dispatch ?? null })
+      });
+      await refreshAll();
+      if (state.crmDealDetail?.deal?.id === dealId) await openDealDetail(dealId);
+    }
+
+    async function batchMoveCol(fromStageId, toStageId) {
+      if (!state.crmPipeId) return;
+      await api("/api/v1/crm/deals/batch-move", {
+        method: "POST",
+        body: JSON.stringify({ pipeline_id: state.crmPipeId, from_stage_id: fromStageId, to_stage_id: toStageId })
+      });
+      await refreshAll();
+    }
+
+    async function openDealDetail(dealId) {
+      const res = await api(`/api/v1/crm/deals/${encodeURIComponent(dealId)}`);
+      state.crmDealDetail = res.detail;
+      const d = res.detail.deal;
+      const a = res.detail.account;
+      const box = document.getElementById("crmDealDetail");
+      box.classList.remove("hidden");
+      box.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+          <div>
+            <strong style="font-size:16px;">${esc(d.title)}</strong>
+            <span class="pill ${d.account_tier === 'A' ? 'ok' : ''}" style="margin-left:6px;">Tier ${esc(a.tier)}</span>
+            <span class="pill">${esc(a.segment)} · ${esc(a.country)}</span>
+            ${d.active_case_id ? `<span class="pill accent">Case: ${esc(d.active_case_id)} (${esc(d.active_case_state || 'active')})</span>` : ''}
+          </div>
+          <button onclick="document.getElementById('crmDealDetail').classList.add('hidden')">Stäng</button>
+        </div>
+        <div class="crm-detail-grid">
+          <div>
+            <h3>Målorganisation &amp; AI-kontext</h3>
+            <div style="font-size:12px;display:grid;gap:4px;">
+              <div><strong>Storlekssignal:</strong> ${esc(a.size_signal || '-')}</div>
+              <div><strong>Nuläge:</strong> ${esc(a.current_solution || '-')}</div>
+              <div><strong>Varför nu:</strong> ${esc(a.why_now || '-')}</div>
+              <div><strong>Beslutsfattare (roll):</strong> ${esc(a.decision_maker_role || '-')}</div>
+              <div><strong>Webb:</strong> ${a.website ? `<a href="${esc(a.website)}" target="_blank" style="color:var(--accent);">${esc(a.website)}</a>` : '-'}</div>
+            </div>
+            <h3 style="margin-top:12px;">Kontakter (${res.detail.contacts.length})</h3>
+            ${res.detail.contacts.map(c => `
+              <div style="font-size:12px;padding:4px 0;border-bottom:1px solid var(--border);">
+                <strong>${esc(c.name)}</strong> (${esc(c.role)}) — ${esc(c.email)} ${esc(c.phone)}
+                <span class="pill" style="font-size:10px;">${esc(c.contact_quality || c.relation)}</span>
+              </div>
+            `).join("") || '<div style="font-size:12px;color:var(--muted);">Inga kontakter ännu.</div>'}
+            <h3 style="margin-top:12px;">Artefakter (${d.artifacts.length})</h3>
+            ${d.artifacts.map(ar => `
+              <div style="font-size:12px;padding:4px 0;border-bottom:1px solid var(--border);">
+                <span class="pill ok" style="font-size:10px;">${esc(ar.kind)}</span> <strong>${esc(ar.title)}</strong>
+                <div style="color:var(--muted);font-size:11px;">${esc(ar.path)}</div>
+              </div>
+            `).join("") || '<div style="font-size:12px;color:var(--muted);">Inga artefakter bifogade ännu.</div>'}
+            <form onsubmit="submitDealArtifact(event,'${esc(d.id)}')" class="row-form">
+              <input id="artKind" type="text" placeholder="Typ (gift_pdf, research_brief...)" style="min-width:110px;" required>
+              <input id="artTitle" type="text" placeholder="Titel" required>
+              <input id="artPath" type="text" placeholder="Sökväg eller URL" required>
+              <button type="submit">+ Artefakt</button>
+            </form>
+          </div>
+          <div>
+            <h3>Flytta steg / Dispatch till Hermes</h3>
+            <div class="row-form" style="margin-top:0;margin-bottom:12px;">
+              <select id="detailStageSel" style="width:auto;flex:1;">
+                ${res.detail.stages.map(st => `<option value="${esc(st.id)}" ${st.id === d.stage_id ? 'selected' : ''}>${st.position}. ${esc(st.name)} [${esc(st.stage_kind)}]</option>`).join("")}
+              </select>
+              <button class="primary" onclick="moveDeal('${esc(d.id)}', document.getElementById('detailStageSel').value, true)">Flytta &amp; Dispatcha Case</button>
+              <button onclick="moveDeal('${esc(d.id)}', document.getElementById('detailStageSel').value, false)">Bara flytta</button>
+            </div>
+            <h3>Tidslinje (${res.detail.interactions.length})</h3>
+            <form onsubmit="submitDealNote(event,'${esc(d.id)}')" class="row-form" style="margin-top:0;margin-bottom:10px;">
+              <select id="noteKind" style="width:auto;">
+                <option value="note">Notis</option>
+                <option value="research">Research</option>
+                <option value="email_draft">Mejlutkast</option>
+                <option value="email_sent">Mejl skickat</option>
+                <option value="email_reply">Svar mottaget</option>
+                <option value="call">Samtal</option>
+                <option value="meeting">Möte</option>
+              </select>
+              <input id="noteSummary" type="text" placeholder="Logga händelse..." required>
+              <button type="submit">Logga</button>
+            </form>
+            <div style="max-height:220px;overflow-y:auto;font-size:12px;">
+              ${res.detail.interactions.map(it => `
+                <div style="padding:4px 0;border-bottom:1px solid var(--border);">
+                  <span style="color:var(--muted);">${esc(it.created_at.slice(0,16).replace('T',' '))}</span>
+                  <span class="pill" style="font-size:10px;padding:1px 5px;">${esc(it.kind)}</span>
+                  ${esc(it.summary)}
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    async function submitDealArtifact(ev, dealId) {
+      ev.preventDefault();
+      await api(`/api/v1/crm/deals/${encodeURIComponent(dealId)}/attach`, {
+        method: "POST",
+        body: JSON.stringify({
+          kind: document.getElementById("artKind").value.trim(),
+          title: document.getElementById("artTitle").value.trim(),
+          path: document.getElementById("artPath").value.trim()
+        })
+      });
+      await openDealDetail(dealId);
+      await refreshAll();
+    }
+
+    async function submitDealNote(ev, dealId) {
+      ev.preventDefault();
+      await api("/api/v1/crm/interactions", {
+        method: "POST",
+        body: JSON.stringify({
+          deal_id: dealId,
+          kind: document.getElementById("noteKind").value,
+          summary: document.getElementById("noteSummary").value.trim()
+        })
+      });
+      await openDealDetail(dealId);
     }
 
     async function setNow(id) { await api(`/api/v1/cases/${encodeURIComponent(id)}/now`, { method: "POST" }); await refreshAll(); }

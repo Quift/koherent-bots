@@ -228,6 +228,32 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/cases/{id}/unschedule", post(unschedule_handler))
         .route("/api/v1/gcal/events", get(gcal_events_handler))
         .route("/api/v1/orgs", get(list_orgs_handler))
+        // E13: AI-Native Sales & CRM Pipelines
+        .route(
+            "/api/v1/crm/accounts",
+            get(crm_list_accounts_handler).post(crm_upsert_account_handler),
+        )
+        .route("/api/v1/crm/accounts/facets", get(crm_account_facets_handler))
+        .route(
+            "/api/v1/crm/contacts",
+            get(crm_list_contacts_handler).post(crm_upsert_contact_handler),
+        )
+        .route(
+            "/api/v1/crm/pipelines",
+            get(crm_list_pipelines_handler).post(crm_create_pipeline_handler),
+        )
+        .route("/api/v1/crm/pipelines/{id}", get(crm_get_pipeline_board_handler))
+        .route(
+            "/api/v1/crm/pipelines/{id}/stages",
+            post(crm_add_stage_handler),
+        )
+        .route("/api/v1/crm/deals", get(crm_list_deals_handler))
+        .route("/api/v1/crm/deals/batch", post(crm_batch_create_deals_handler))
+        .route("/api/v1/crm/deals/batch-move", post(crm_batch_move_deals_handler))
+        .route("/api/v1/crm/deals/{id}", get(crm_get_deal_detail_handler))
+        .route("/api/v1/crm/deals/{id}/move", post(crm_move_deal_handler))
+        .route("/api/v1/crm/deals/{id}/attach", post(crm_attach_artifact_handler))
+        .route("/api/v1/crm/interactions", post(crm_log_interaction_handler))
         .route("/api/v1/tasks/{id}/toggle", post(toggle_task_handler))
         .route(
             "/api/v1/documents",
@@ -1659,4 +1685,280 @@ async fn list_orgs_handler(
     let actor = authenticate(&state, &db, &headers, None)?;
     let orgs = db.list_orgs(&actor)?;
     Ok(Json(serde_json::json!({ "ok": true, "orgs": orgs })))
+}
+
+// ============================================================================
+// E13: AI-Native Sales & CRM Pipelines REST handlers
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct CrmAccountsQuery {
+    org_id: Option<String>,
+    segment: Option<String>,
+    country: Option<String>,
+    tier: Option<String>,
+    q: Option<String>,
+    has_contact: Option<bool>,
+    exclude_pipeline_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn crm_list_accounts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CrmAccountsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let filter = crate::crm::CrmAccountFilter {
+        org_id: q.org_id,
+        segment: q.segment,
+        country: q.country,
+        tier: q.tier,
+        q: q.q,
+        has_contact: q.has_contact,
+        exclude_pipeline_id: q.exclude_pipeline_id,
+        limit: q.limit.or(Some(500)),
+    };
+    let accounts = db.crm_list_accounts(&actor, &filter)?;
+    Ok(Json(serde_json::json!({ "ok": true, "accounts": accounts })))
+}
+
+async fn crm_upsert_account_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::crm::NewCrmAccount>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let account = db.crm_upsert_account(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "account": account })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CrmOrgQuery {
+    org_id: Option<String>,
+}
+
+async fn crm_account_facets_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CrmOrgQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let facets = db.crm_account_facets(&actor, q.org_id.as_deref())?;
+    Ok(Json(serde_json::json!({ "ok": true, "facets": facets })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CrmContactsQuery {
+    org_id: Option<String>,
+    account_id: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn crm_list_contacts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CrmContactsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let contacts = db.crm_list_contacts(
+        &actor,
+        q.org_id.as_deref(),
+        q.account_id.as_deref(),
+        q.q.as_deref(),
+        q.limit.or(Some(500)),
+    )?;
+    Ok(Json(serde_json::json!({ "ok": true, "contacts": contacts })))
+}
+
+async fn crm_upsert_contact_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::crm::NewCrmContact>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let contact = db.crm_upsert_contact(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "contact": contact })))
+}
+
+async fn crm_list_pipelines_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CrmOrgQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let pipelines = db.crm_list_pipelines(&actor, q.org_id.as_deref())?;
+    Ok(Json(serde_json::json!({ "ok": true, "pipelines": pipelines })))
+}
+
+async fn crm_create_pipeline_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::crm::NewCrmPipeline>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let board = db.crm_create_pipeline(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "board": board })))
+}
+
+async fn crm_get_pipeline_board_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let board = db.crm_get_pipeline_board(&actor, &id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "board": board })))
+}
+
+async fn crm_add_stage_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<crate::crm::NewCrmStage>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let stage = db.crm_add_stage(&actor, &id, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "stage": stage })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CrmDealsQuery {
+    pipeline_id: Option<String>,
+    stage_id: Option<String>,
+    org_id: Option<String>,
+}
+
+async fn crm_list_deals_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CrmDealsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let deals = db.crm_list_deals(
+        &actor,
+        q.pipeline_id.as_deref(),
+        q.stage_id.as_deref(),
+        q.org_id.as_deref(),
+    )?;
+    Ok(Json(serde_json::json!({ "ok": true, "deals": deals })))
+}
+
+async fn crm_batch_create_deals_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::crm::BatchCreateDealsRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
+    let result = db.crm_batch_create_deals(&actor, req)?;
+    state.publish_since(&db, before, &actor.id);
+    Ok(Json(serde_json::json!({ "ok": true, "result": result })))
+}
+
+async fn crm_get_deal_detail_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let detail = db.crm_get_deal_detail(&actor, &id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "detail": detail })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CrmMoveDealReq {
+    stage_id: String,
+    #[serde(default)]
+    dispatch: Option<bool>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn crm_move_deal_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CrmMoveDealReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
+    let moved = db.crm_move_deal(&actor, &id, &req.stage_id, req.dispatch, req.note.as_deref())?;
+    state.publish_since(&db, before, &actor.id);
+    Ok(Json(serde_json::json!({ "ok": true, "moved": moved })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CrmBatchMoveReq {
+    pipeline_id: String,
+    from_stage_id: Option<String>,
+    to_stage_id: String,
+    #[serde(default)]
+    deal_ids: Vec<String>,
+    #[serde(default)]
+    dispatch: Option<bool>,
+}
+
+async fn crm_batch_move_deals_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CrmBatchMoveReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let before = db.last_event_id()?;
+    let moved = db.crm_batch_move_deals(
+        &actor,
+        &req.pipeline_id,
+        req.from_stage_id.as_deref(),
+        &req.to_stage_id,
+        req.deal_ids,
+        req.dispatch,
+    )?;
+    state.publish_since(&db, before, &actor.id);
+    Ok(Json(serde_json::json!({ "ok": true, "count": moved.len(), "moved": moved })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CrmAttachReq {
+    kind: String,
+    title: String,
+    path: String,
+}
+
+async fn crm_attach_artifact_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CrmAttachReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let deal = db.crm_attach_artifact(&actor, &id, &req.kind, &req.title, &req.path)?;
+    Ok(Json(serde_json::json!({ "ok": true, "deal": deal })))
+}
+
+async fn crm_log_interaction_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::crm::NewCrmInteraction>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let interaction = db.crm_log_interaction(&actor, req)?;
+    Ok(Json(serde_json::json!({ "ok": true, "interaction": interaction })))
 }

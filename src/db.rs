@@ -738,6 +738,9 @@ impl Database {
         // E11: vault documents as records (books, briefings, journal, versioned planning text).
         self.init_records()?;
 
+        // E13: AI-native sales & CRM pipelines (accounts, contacts, pipelines, stages, deals, interactions).
+        self.init_crm()?;
+
         self.seed_default_actors()?;
         self.seed_default_orgs()?;
         Ok(())

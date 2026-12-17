@@ -3,6 +3,7 @@ pub mod caldav;
 pub mod cardmap;
 pub mod client;
 pub mod context;
+pub mod crm;
 pub mod db;
 pub mod gcal;
 pub mod hermes1;

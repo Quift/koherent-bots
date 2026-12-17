@@ -1,6 +1,11 @@
 use anyhow::{Context, Result};
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use koherent::crm::{
+    BatchCreateDealsRequest, CrmAccount, CrmAccountFilter, CrmContact, CrmDeal, CrmDealDetail,
+    CrmInteraction, CrmPipeline, CrmPipelineBoard, CrmStage, MoveDealResult, NewCrmAccount,
+    NewCrmContact, NewCrmInteraction, NewCrmPipeline, NewCrmStage, BatchCreateDealsResult,
+};
 use koherent::db::Database;
 use koherent::hermes1::default_hermes_kanban_db;
 use koherent::mcp::run_mcp_stdio;
@@ -337,6 +342,12 @@ enum Commands {
     Org {
         #[command(subcommand)]
         action: OrgCommands,
+    },
+
+    /// E13 AI-Native Sales & CRM Pipelines (Universe accounts, contacts, pipes, batch deals, artifacts)
+    Crm {
+        #[command(subcommand)]
+        action: CrmCommands,
     },
 
     /// One-time Vault cutover migration (pre-flight backup -> import -> personal/ & professional/ -> retire planning/)
@@ -814,6 +825,232 @@ enum StorageCommands {
         /// Keep the newest N timestamped snapshots on the NAS (0 = keep all)
         #[arg(long, default_value_t = koherent::storage::DEFAULT_BACKUP_KEEP)]
         keep: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CrmCommands {
+    /// Target organizations (Universe)
+    Account {
+        #[command(subcommand)]
+        action: CrmAccountCommands,
+    },
+    /// People & contact paths
+    Contact {
+        #[command(subcommand)]
+        action: CrmContactCommands,
+    },
+    /// Sales & AI-production pipelines and stages
+    Pipe {
+        #[command(subcommand)]
+        action: CrmPipeCommands,
+    },
+    /// Deals moving through pipelines (mass-create, move, dispatch to cases, attach artifacts)
+    Deal {
+        #[command(subcommand)]
+        action: CrmDealCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CrmAccountCommands {
+    List {
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        segment: Option<String>,
+        #[arg(long)]
+        country: Option<String>,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Add {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        segment: String,
+        #[arg(long, default_value = "")]
+        country: String,
+        #[arg(long, default_value = "")]
+        region: String,
+        #[arg(long, default_value = "B")]
+        tier: String,
+        #[arg(long, default_value = "")]
+        website: String,
+        #[arg(long, default_value = "")]
+        size_signal: String,
+        #[arg(long, default_value = "")]
+        why_now: String,
+        #[arg(long, default_value = "")]
+        dm_role: String,
+        #[arg(long, default_value = "")]
+        source: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CrmContactCommands {
+    List {
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Add {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, default_value = "")]
+        role: String,
+        #[arg(long, default_value = "")]
+        email: String,
+        #[arg(long, default_value = "")]
+        phone: String,
+        #[arg(long, default_value = "")]
+        quality: String,
+        #[arg(long, default_value = "")]
+        source: String,
+        #[arg(long, default_value = "prospect")]
+        relation: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CrmPipeCommands {
+    List {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    Create {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Preset stages: ai-native-b2b | podcast | investor | consulting
+        #[arg(long, default_value = "ai-native-b2b")]
+        preset: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        contract: Option<String>,
+        #[arg(long, default_value = "SEK")]
+        currency: String,
+    },
+    Show {
+        pipeline_id: String,
+    },
+    StageAdd {
+        pipeline_id: String,
+        #[arg(long)]
+        name: String,
+        /// intake | agent | gate | outreach | human | won | lost | parked
+        #[arg(long, default_value = "agent")]
+        kind: String,
+        #[arg(long)]
+        position: Option<i64>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        skill: Option<String>,
+        #[arg(long, default_value = "")]
+        artifact: String,
+        #[arg(long, default_value = "")]
+        prompt: String,
+        #[arg(long)]
+        auto_case: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CrmDealCommands {
+    /// Mass-create deals in a pipeline from a filtered Universe selection (idempotent)
+    BatchCreate {
+        pipeline_id: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        segment: Option<String>,
+        #[arg(long)]
+        country: Option<String>,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        pipeline: Option<String>,
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    Show {
+        deal_id: String,
+    },
+    Move {
+        deal_id: String,
+        stage: String,
+        /// Force-create a linked Koherent case for this stage
+        #[arg(long)]
+        dispatch: bool,
+        /// Suppress automatic case creation even if stage has auto_create_case=1
+        #[arg(long)]
+        no_dispatch: bool,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    BatchMove {
+        pipeline_id: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        dispatch: bool,
+        #[arg(long)]
+        no_dispatch: bool,
+    },
+    Attach {
+        deal_id: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        path: String,
+    },
+    Log {
+        deal_id: String,
+        #[arg(long, default_value = "note")]
+        kind: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long, default_value = "")]
+        detail: String,
     },
 }
 
@@ -1833,6 +2070,7 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Crm { action } => run_crm_local(&db, &actor, action, cli.json)?,
         Commands::MigrateVault {
             vault_dir,
             cutover,
@@ -2457,6 +2695,7 @@ fn run_client(
                 return Err(ClientError::unsupported("org set-status").into());
             }
         },
+        Commands::Crm { action } => run_crm_remote(cfg, action, as_json)?,
         Commands::Gcal { action } => match action {
             GcalCommands::List { days } => {
                 let query = qs(&[("days", Some(days.to_string()))]);
@@ -2859,6 +3098,764 @@ fn run_client_hermes(
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn dispatch_flag(dispatch: bool, no_dispatch: bool) -> Option<bool> {
+    if dispatch {
+        Some(true)
+    } else if no_dispatch {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn print_crm_board(board: &CrmPipelineBoard) {
+    println!(
+        "Pipeline: {} [{}] ({}) — {} deals",
+        board.pipeline.name, board.pipeline.id, board.pipeline.org_id, board.total_deals
+    );
+    for col in &board.columns {
+        let tag = match col.stage.agent_profile.as_deref() {
+            Some(a) => format!("{}:{}", col.stage.stage_kind.to_uppercase(), a),
+            None => col.stage.stage_kind.to_uppercase(),
+        };
+        println!(
+            "\n  {}. {} [{}] ({})  id={}",
+            col.stage.position,
+            col.stage.name,
+            tag,
+            col.deals.len(),
+            col.stage.id
+        );
+        for d in &col.deals {
+            let case_badge = d
+                .active_case_id
+                .as_deref()
+                .map(|c| format!(" case={c}"))
+                .unwrap_or_default();
+            let art_badge = if d.artifacts.is_empty() {
+                String::new()
+            } else {
+                format!(" artifacts={}", d.artifacts.len())
+            };
+            println!(
+                "     - [{}] {:28} {:8} {:3} id={}{}{}",
+                d.account_tier,
+                d.title,
+                d.account_segment,
+                d.account_country,
+                d.id,
+                art_badge,
+                case_badge
+            );
+        }
+    }
+}
+
+fn print_crm_deal_detail(det: &CrmDealDetail) {
+    println!(
+        "Deal: {} [{}]  status={}  stage={} ({})",
+        det.deal.title, det.deal.id, det.deal.status, det.stage.name, det.stage.stage_kind
+    );
+    println!(
+        "  Org: {} | Segment: {} | Country: {} | Tier: {}",
+        det.account.org_id, det.account.segment, det.account.country, det.account.tier
+    );
+    if !det.account.why_now.is_empty() {
+        println!("  Varför nu: {}", det.account.why_now);
+    }
+    if let Some(ref cid) = det.deal.active_case_id {
+        println!(
+            "  Active case: {} ({})",
+            cid,
+            det.deal.active_case_state.as_deref().unwrap_or("-")
+        );
+    }
+    if !det.contacts.is_empty() {
+        println!("  Kontakter:");
+        for c in &det.contacts {
+            println!("    - {} ({}) {} {} [{}]", c.name, c.role, c.email, c.phone, c.contact_quality);
+        }
+    }
+    if !det.deal.artifacts.is_empty() {
+        println!("  Artefakter:");
+        for a in &det.deal.artifacts {
+            println!("    - [{}] {} -> {}", a.kind, a.title, a.path);
+        }
+    }
+    if !det.interactions.is_empty() {
+        println!("  Tidslinje ({}):", det.interactions.len());
+        for it in det.interactions.iter().take(15) {
+            println!("    - {} [{}] {}", &it.created_at[..16.min(it.created_at.len())], it.kind, it.summary);
+        }
+    }
+}
+
+fn run_crm_local(
+    db: &Database,
+    actor: &koherent::models::Actor,
+    action: CrmCommands,
+    as_json: bool,
+) -> Result<()> {
+    match action {
+        CrmCommands::Account { action } => match action {
+            CrmAccountCommands::List { org, segment, country, tier, q, limit } => {
+                let accs = db.crm_list_accounts(
+                    actor,
+                    &CrmAccountFilter {
+                        org_id: org,
+                        segment,
+                        country,
+                        tier,
+                        q,
+                        limit: Some(limit),
+                        ..Default::default()
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&accs)?);
+                } else {
+                    for a in &accs {
+                        println!(
+                            "[{}] {:14} {:12} {:2} {:32} contacts={} deals={} id={}",
+                            a.tier, a.org_id, a.segment, a.country, a.name, a.contact_count, a.deal_count, a.id
+                        );
+                    }
+                    println!("({} accounts)", accs.len());
+                }
+            }
+            CrmAccountCommands::Add {
+                org, name, segment, country, region, tier, website, size_signal, why_now, dm_role, source,
+            } => {
+                let acc = db.crm_upsert_account(
+                    actor,
+                    NewCrmAccount {
+                        org_id: org,
+                        name,
+                        segment,
+                        country,
+                        region,
+                        tier,
+                        website,
+                        size_signal,
+                        why_now,
+                        decision_maker_role: dm_role,
+                        source_url: source,
+                        ..Default::default()
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&acc)?);
+                } else {
+                    println!("Upserted account {} ({})", acc.id, acc.name);
+                }
+            }
+        },
+        CrmCommands::Contact { action } => match action {
+            CrmContactCommands::List { org, account, q, limit } => {
+                let cs = db.crm_list_contacts(
+                    actor,
+                    org.as_deref(),
+                    account.as_deref(),
+                    q.as_deref(),
+                    Some(limit),
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&cs)?);
+                } else {
+                    for c in &cs {
+                        println!(
+                            "{:24} {:24} {:28} {:16} [{}]",
+                            c.name, c.role, c.email, c.phone, c.contact_quality
+                        );
+                    }
+                    println!("({} contacts)", cs.len());
+                }
+            }
+            CrmContactCommands::Add {
+                org, name, account, role, email, phone, quality, source, relation,
+            } => {
+                let c = db.crm_upsert_contact(
+                    actor,
+                    NewCrmContact {
+                        org_id: org,
+                        account_id: account,
+                        name,
+                        role,
+                        email,
+                        phone,
+                        contact_quality: quality,
+                        source_url: source,
+                        relation,
+                        ..Default::default()
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&c)?);
+                } else {
+                    println!("Upserted contact {} ({})", c.id, c.name);
+                }
+            }
+        },
+        CrmCommands::Pipe { action } => match action {
+            CrmPipeCommands::List { org } => {
+                let pipes = db.crm_list_pipelines(actor, org.as_deref())?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&pipes)?);
+                } else {
+                    for p in &pipes {
+                        println!(
+                            "{:28} {:15} stages={:2} deals={:3}  {}",
+                            p.id, p.org_id, p.stage_count, p.deal_count, p.name
+                        );
+                    }
+                }
+            }
+            CrmPipeCommands::Create {
+                org, name, id, description, preset, project, contract, currency,
+            } => {
+                let board = db.crm_create_pipeline(
+                    actor,
+                    NewCrmPipeline {
+                        id,
+                        org_id: org,
+                        name,
+                        description,
+                        project_id: project,
+                        contract_id: contract,
+                        default_currency: currency,
+                        preset: Some(preset),
+                        stages: vec![],
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&board)?);
+                } else {
+                    print_crm_board(&board);
+                }
+            }
+            CrmPipeCommands::Show { pipeline_id } => {
+                let board = db.crm_get_pipeline_board(actor, &pipeline_id)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&board)?);
+                } else {
+                    print_crm_board(&board);
+                }
+            }
+            CrmPipeCommands::StageAdd {
+                pipeline_id, name, kind, position, agent, skill, artifact, prompt, auto_case,
+            } => {
+                let st = db.crm_add_stage(
+                    actor,
+                    &pipeline_id,
+                    NewCrmStage {
+                        name,
+                        stage_kind: kind,
+                        position,
+                        agent_profile: agent,
+                        skill_ref: skill,
+                        prompt_template: prompt,
+                        auto_create_case: auto_case,
+                        expected_artifact: artifact,
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Added stage {}. {} ({})", st.position, st.name, st.id);
+                }
+            }
+        },
+        CrmCommands::Deal { action } => match action {
+            CrmDealCommands::BatchCreate {
+                pipeline_id, org, segment, country, tier, q, limit, stage, priority,
+            } => {
+                let res = db.crm_batch_create_deals(
+                    actor,
+                    BatchCreateDealsRequest {
+                        pipeline_id,
+                        stage_id: stage,
+                        account_ids: vec![],
+                        filter: CrmAccountFilter {
+                            org_id: org,
+                            segment,
+                            country,
+                            tier,
+                            q,
+                            limit,
+                            ..Default::default()
+                        },
+                        priority,
+                        value_amount: None,
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Created {} deals in {} (stage {}), skipped {} already in pipeline",
+                        res.created.len(),
+                        res.pipeline_id,
+                        res.stage_id,
+                        res.skipped_existing
+                    );
+                }
+            }
+            CrmDealCommands::List { pipeline, stage, org } => {
+                let deals = db.crm_list_deals(
+                    actor,
+                    pipeline.as_deref(),
+                    stage.as_deref(),
+                    org.as_deref(),
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&deals)?);
+                } else {
+                    for d in &deals {
+                        println!(
+                            "[{}] {:26} {:28} {:10} id={}",
+                            d.account_tier, d.title, d.stage_id, d.status, d.id
+                        );
+                    }
+                    println!("({} deals)", deals.len());
+                }
+            }
+            CrmDealCommands::Show { deal_id } => {
+                let det = db.crm_get_deal_detail(actor, &deal_id)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&det)?);
+                } else {
+                    print_crm_deal_detail(&det);
+                }
+            }
+            CrmDealCommands::Move {
+                deal_id, stage, dispatch, no_dispatch, note,
+            } => {
+                let moved = db.crm_move_deal(
+                    actor,
+                    &deal_id,
+                    &stage,
+                    dispatch_flag(dispatch, no_dispatch),
+                    note.as_deref(),
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&moved)?);
+                } else {
+                    println!(
+                        "Moved {} -> {} (status={}){}",
+                        moved.deal.id,
+                        moved.deal.stage_id,
+                        moved.deal.status,
+                        moved
+                            .dispatched_case_id
+                            .as_deref()
+                            .map(|c| format!(" | dispatched case {c}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+            CrmDealCommands::BatchMove {
+                pipeline_id, from, to, dispatch, no_dispatch,
+            } => {
+                let moved = db.crm_batch_move_deals(
+                    actor,
+                    &pipeline_id,
+                    Some(&from),
+                    &to,
+                    vec![],
+                    dispatch_flag(dispatch, no_dispatch),
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&moved)?);
+                } else {
+                    let cases = moved.iter().filter(|m| m.dispatched_case_id.is_some()).count();
+                    println!(
+                        "Batch-moved {} deals in {} ({} -> {}), {} cases dispatched",
+                        moved.len(),
+                        pipeline_id,
+                        from,
+                        to,
+                        cases
+                    );
+                }
+            }
+            CrmDealCommands::Attach { deal_id, kind, title, path } => {
+                let deal = db.crm_attach_artifact(actor, &deal_id, &kind, &title, &path)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&deal)?);
+                } else {
+                    println!(
+                        "Attached [{}] '{}' to {} ({} total artifacts)",
+                        kind,
+                        title,
+                        deal.id,
+                        deal.artifacts.len()
+                    );
+                }
+            }
+            CrmDealCommands::Log { deal_id, kind, summary, detail } => {
+                let it = db.crm_log_interaction(
+                    actor,
+                    NewCrmInteraction {
+                        deal_id: Some(deal_id),
+                        kind,
+                        summary,
+                        detail_md: detail,
+                        ..Default::default()
+                    },
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&it)?);
+                } else {
+                    println!("Logged #{} [{}]: {}", it.id, it.kind, it.summary);
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn run_crm_remote(
+    cfg: &koherent::client::RemoteConfig,
+    action: CrmCommands,
+    as_json: bool,
+) -> Result<()> {
+    use koherent::client::seg;
+    use serde_json::json;
+
+    let field = |v: &serde_json::Value, key: &str| -> Result<serde_json::Value> {
+        v.get(key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("server response missing '{key}'"))
+    };
+
+    match action {
+        CrmCommands::Account { action } => match action {
+            CrmAccountCommands::List { org, segment, country, tier, q, limit } => {
+                let v = cfg.get_query(
+                    "/api/v1/crm/accounts",
+                    &[
+                        ("org_id", org.unwrap_or_default()),
+                        ("segment", segment.unwrap_or_default()),
+                        ("country", country.unwrap_or_default()),
+                        ("tier", tier.unwrap_or_default()),
+                        ("q", q.unwrap_or_default()),
+                        ("limit", limit.to_string()),
+                    ],
+                )?;
+                let accs: Vec<CrmAccount> = serde_json::from_value(field(&v, "accounts")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&accs)?);
+                } else {
+                    for a in &accs {
+                        println!(
+                            "[{}] {:14} {:12} {:2} {:32} contacts={} deals={} id={}",
+                            a.tier, a.org_id, a.segment, a.country, a.name, a.contact_count, a.deal_count, a.id
+                        );
+                    }
+                    println!("({} accounts)", accs.len());
+                }
+            }
+            CrmAccountCommands::Add {
+                org, name, segment, country, region, tier, website, size_signal, why_now, dm_role, source,
+            } => {
+                let body = serde_json::to_value(NewCrmAccount {
+                    org_id: org,
+                    name,
+                    segment,
+                    country,
+                    region,
+                    tier,
+                    website,
+                    size_signal,
+                    why_now,
+                    decision_maker_role: dm_role,
+                    source_url: source,
+                    ..Default::default()
+                })?;
+                let v = cfg.post("/api/v1/crm/accounts", &body)?;
+                let acc: CrmAccount = serde_json::from_value(field(&v, "account")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&acc)?);
+                } else {
+                    println!("Upserted account {} ({})", acc.id, acc.name);
+                }
+            }
+        },
+        CrmCommands::Contact { action } => match action {
+            CrmContactCommands::List { org, account, q, limit } => {
+                let v = cfg.get_query(
+                    "/api/v1/crm/contacts",
+                    &[
+                        ("org_id", org.unwrap_or_default()),
+                        ("account_id", account.unwrap_or_default()),
+                        ("q", q.unwrap_or_default()),
+                        ("limit", limit.to_string()),
+                    ],
+                )?;
+                let cs: Vec<CrmContact> = serde_json::from_value(field(&v, "contacts")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&cs)?);
+                } else {
+                    for c in &cs {
+                        println!(
+                            "{:24} {:24} {:28} {:16} [{}]",
+                            c.name, c.role, c.email, c.phone, c.contact_quality
+                        );
+                    }
+                    println!("({} contacts)", cs.len());
+                }
+            }
+            CrmContactCommands::Add {
+                org, name, account, role, email, phone, quality, source, relation,
+            } => {
+                let body = serde_json::to_value(NewCrmContact {
+                    org_id: org,
+                    account_id: account,
+                    name,
+                    role,
+                    email,
+                    phone,
+                    contact_quality: quality,
+                    source_url: source,
+                    relation,
+                    ..Default::default()
+                })?;
+                let v = cfg.post("/api/v1/crm/contacts", &body)?;
+                let c: CrmContact = serde_json::from_value(field(&v, "contact")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&c)?);
+                } else {
+                    println!("Upserted contact {} ({})", c.id, c.name);
+                }
+            }
+        },
+        CrmCommands::Pipe { action } => match action {
+            CrmPipeCommands::List { org } => {
+                let v = match org {
+                    Some(o) => cfg.get_query("/api/v1/crm/pipelines", &[("org_id", o)])?,
+                    None => cfg.get("/api/v1/crm/pipelines")?,
+                };
+                let pipes: Vec<CrmPipeline> = serde_json::from_value(field(&v, "pipelines")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&pipes)?);
+                } else {
+                    for p in &pipes {
+                        println!(
+                            "{:28} {:15} stages={:2} deals={:3}  {}",
+                            p.id, p.org_id, p.stage_count, p.deal_count, p.name
+                        );
+                    }
+                }
+            }
+            CrmPipeCommands::Create {
+                org, name, id, description, preset, project, contract, currency,
+            } => {
+                let body = serde_json::to_value(NewCrmPipeline {
+                    id,
+                    org_id: org,
+                    name,
+                    description,
+                    project_id: project,
+                    contract_id: contract,
+                    default_currency: currency,
+                    preset: Some(preset),
+                    stages: vec![],
+                })?;
+                let v = cfg.post("/api/v1/crm/pipelines", &body)?;
+                let board: CrmPipelineBoard = serde_json::from_value(field(&v, "board")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&board)?);
+                } else {
+                    print_crm_board(&board);
+                }
+            }
+            CrmPipeCommands::Show { pipeline_id } => {
+                let v = cfg.get(&format!("/api/v1/crm/pipelines/{}", seg(&pipeline_id)))?;
+                let board: CrmPipelineBoard = serde_json::from_value(field(&v, "board")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&board)?);
+                } else {
+                    print_crm_board(&board);
+                }
+            }
+            CrmPipeCommands::StageAdd {
+                pipeline_id, name, kind, position, agent, skill, artifact, prompt, auto_case,
+            } => {
+                let body = serde_json::to_value(NewCrmStage {
+                    name,
+                    stage_kind: kind,
+                    position,
+                    agent_profile: agent,
+                    skill_ref: skill,
+                    prompt_template: prompt,
+                    auto_create_case: auto_case,
+                    expected_artifact: artifact,
+                })?;
+                let v = cfg.post(&format!("/api/v1/crm/pipelines/{}/stages", seg(&pipeline_id)), &body)?;
+                let st: CrmStage = serde_json::from_value(field(&v, "stage")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Added stage {}. {} ({})", st.position, st.name, st.id);
+                }
+            }
+        },
+        CrmCommands::Deal { action } => match action {
+            CrmDealCommands::BatchCreate {
+                pipeline_id, org, segment, country, tier, q, limit, stage, priority,
+            } => {
+                let body = serde_json::to_value(BatchCreateDealsRequest {
+                    pipeline_id,
+                    stage_id: stage,
+                    account_ids: vec![],
+                    filter: CrmAccountFilter {
+                        org_id: org,
+                        segment,
+                        country,
+                        tier,
+                        q,
+                        limit,
+                        ..Default::default()
+                    },
+                    priority,
+                    value_amount: None,
+                })?;
+                let v = cfg.post("/api/v1/crm/deals/batch", &body)?;
+                let res: BatchCreateDealsResult = serde_json::from_value(field(&v, "result")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Created {} deals in {} (stage {}), skipped {} already in pipeline",
+                        res.created.len(),
+                        res.pipeline_id,
+                        res.stage_id,
+                        res.skipped_existing
+                    );
+                }
+            }
+            CrmDealCommands::List { pipeline, stage, org } => {
+                let mut pairs = Vec::new();
+                if let Some(p) = pipeline {
+                    pairs.push(("pipeline_id", p));
+                }
+                if let Some(s) = stage {
+                    pairs.push(("stage_id", s));
+                }
+                if let Some(o) = org {
+                    pairs.push(("org_id", o));
+                }
+                let v = cfg.get_query("/api/v1/crm/deals", &pairs)?;
+                let deals: Vec<CrmDeal> = serde_json::from_value(field(&v, "deals")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&deals)?);
+                } else {
+                    for d in &deals {
+                        println!(
+                            "[{}] {:26} {:28} {:10} id={}",
+                            d.account_tier, d.title, d.stage_id, d.status, d.id
+                        );
+                    }
+                    println!("({} deals)", deals.len());
+                }
+            }
+            CrmDealCommands::Show { deal_id } => {
+                let v = cfg.get(&format!("/api/v1/crm/deals/{}", seg(&deal_id)))?;
+                let det: CrmDealDetail = serde_json::from_value(field(&v, "detail")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&det)?);
+                } else {
+                    print_crm_deal_detail(&det);
+                }
+            }
+            CrmDealCommands::Move {
+                deal_id, stage, dispatch, no_dispatch, note,
+            } => {
+                let body = json!({
+                    "stage_id": stage,
+                    "dispatch": dispatch_flag(dispatch, no_dispatch),
+                    "note": note,
+                });
+                let v = cfg.post(&format!("/api/v1/crm/deals/{}/move", seg(&deal_id)), &body)?;
+                let moved: MoveDealResult = serde_json::from_value(field(&v, "moved")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&moved)?);
+                } else {
+                    println!(
+                        "Moved {} -> {} (status={}){}",
+                        moved.deal.id,
+                        moved.deal.stage_id,
+                        moved.deal.status,
+                        moved
+                            .dispatched_case_id
+                            .as_deref()
+                            .map(|c| format!(" | dispatched case {c}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+            CrmDealCommands::BatchMove {
+                pipeline_id, from, to, dispatch, no_dispatch,
+            } => {
+                let body = json!({
+                    "pipeline_id": pipeline_id,
+                    "from_stage_id": from,
+                    "to_stage_id": to,
+                    "dispatch": dispatch_flag(dispatch, no_dispatch),
+                });
+                let v = cfg.post("/api/v1/crm/deals/batch-move", &body)?;
+                let moved: Vec<MoveDealResult> = serde_json::from_value(field(&v, "moved")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&moved)?);
+                } else {
+                    let cases = moved.iter().filter(|m| m.dispatched_case_id.is_some()).count();
+                    println!(
+                        "Batch-moved {} deals in {} ({} -> {}), {} cases dispatched",
+                        moved.len(),
+                        pipeline_id,
+                        from,
+                        to,
+                        cases
+                    );
+                }
+            }
+            CrmDealCommands::Attach { deal_id, kind, title, path } => {
+                let body = json!({ "kind": kind, "title": title, "path": path });
+                let v = cfg.post(&format!("/api/v1/crm/deals/{}/attach", seg(&deal_id)), &body)?;
+                let deal: CrmDeal = serde_json::from_value(field(&v, "deal")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&deal)?);
+                } else {
+                    println!(
+                        "Attached [{}] '{}' to {} ({} total artifacts)",
+                        kind,
+                        title,
+                        deal.id,
+                        deal.artifacts.len()
+                    );
+                }
+            }
+            CrmDealCommands::Log { deal_id, kind, summary, detail } => {
+                let body = serde_json::to_value(NewCrmInteraction {
+                    deal_id: Some(deal_id),
+                    kind,
+                    summary,
+                    detail_md: detail,
+                    ..Default::default()
+                })?;
+                let v = cfg.post("/api/v1/crm/interactions", &body)?;
+                let it: CrmInteraction = serde_json::from_value(field(&v, "interaction")?)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&it)?);
+                } else {
+                    println!("Logged #{} [{}]: {}", it.id, it.kind, it.summary);
+                }
+            }
+        },
     }
     Ok(())
 }

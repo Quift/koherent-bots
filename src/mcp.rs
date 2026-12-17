@@ -258,6 +258,87 @@ pub fn handle_mcp_request(
                             },
                             "required": ["kind", "id"]
                         }
+                    },
+                    {
+                        "name": "koherent_crm_pipelines",
+                        "description": "List AI-native sales CRM pipelines visible to this actor (optionally filtered by org_id).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "org_id": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "koherent_crm_board",
+                        "description": "Get full Kanban board (stages + deals + active cases + artifacts) for a CRM pipeline.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "pipeline_id": { "type": "string" }
+                            },
+                            "required": ["pipeline_id"]
+                        }
+                    },
+                    {
+                        "name": "koherent_crm_accounts",
+                        "description": "Search/filter target orgs in the CRM Universe by org_id, segment, country, tier (A/B/C), or query.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "org_id": { "type": "string" },
+                                "segment": { "type": "string" },
+                                "country": { "type": "string" },
+                                "tier": { "type": "string" },
+                                "q": { "type": "string" },
+                                "limit": { "type": "integer", "default": 50 }
+                            }
+                        }
+                    },
+                    {
+                        "name": "koherent_crm_batch_create_deals",
+                        "description": "Mass-create deals in a pipeline from a Universe filter or explicit account_ids (idempotent).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "pipeline_id": { "type": "string" },
+                                "stage_id": { "type": "string" },
+                                "org_id": { "type": "string" },
+                                "segment": { "type": "string" },
+                                "country": { "type": "string" },
+                                "tier": { "type": "string" },
+                                "limit": { "type": "integer" }
+                            },
+                            "required": ["pipeline_id"]
+                        }
+                    },
+                    {
+                        "name": "koherent_crm_deal_move",
+                        "description": "Move a CRM deal to another stage (by stage_id, slug, or 1-based position). Optionally dispatches a linked Koherent case.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "deal_id": { "type": "string" },
+                                "stage": { "type": "string" },
+                                "dispatch": { "type": "boolean" },
+                                "note": { "type": "string" }
+                            },
+                            "required": ["deal_id", "stage"]
+                        }
+                    },
+                    {
+                        "name": "koherent_crm_deal_attach",
+                        "description": "Attach a generated artifact (research brief, gift PDF, email draft, demo URL) to a CRM deal.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "deal_id": { "type": "string" },
+                                "kind": { "type": "string" },
+                                "title": { "type": "string" },
+                                "path": { "type": "string" }
+                            },
+                            "required": ["deal_id", "kind", "title", "path"]
+                        }
                     }
                 ]
             }),
@@ -522,6 +603,91 @@ fn dispatch_tool_call(
             } else {
                 Ok(serde_json::Value::String(out.markdown))
             }
+        }
+        "koherent_crm_pipelines" => {
+            let org_id = args.get("org_id").and_then(|v| v.as_str());
+            let pipes = db.crm_list_pipelines(actor, org_id)?;
+            Ok(serde_json::json!({ "pipelines": pipes }))
+        }
+        "koherent_crm_board" => {
+            let pid = args
+                .get("pipeline_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("pipeline_id required"))?;
+            let board = db.crm_get_pipeline_board(actor, pid)?;
+            Ok(serde_json::json!({ "board": board }))
+        }
+        "koherent_crm_accounts" => {
+            let filter = crate::crm::CrmAccountFilter {
+                org_id: args.get("org_id").and_then(|v| v.as_str()).map(str::to_string),
+                segment: args.get("segment").and_then(|v| v.as_str()).map(str::to_string),
+                country: args.get("country").and_then(|v| v.as_str()).map(str::to_string),
+                tier: args.get("tier").and_then(|v| v.as_str()).map(str::to_string),
+                q: args.get("q").and_then(|v| v.as_str()).map(str::to_string),
+                limit: args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .or(Some(50)),
+                ..Default::default()
+            };
+            let accounts = db.crm_list_accounts(actor, &filter)?;
+            Ok(serde_json::json!({ "accounts": accounts }))
+        }
+        "koherent_crm_batch_create_deals" => {
+            let req = crate::crm::BatchCreateDealsRequest {
+                pipeline_id: args
+                    .get("pipeline_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("pipeline_id required"))?
+                    .to_string(),
+                stage_id: args.get("stage_id").and_then(|v| v.as_str()).map(str::to_string),
+                filter: crate::crm::CrmAccountFilter {
+                    org_id: args.get("org_id").and_then(|v| v.as_str()).map(str::to_string),
+                    segment: args.get("segment").and_then(|v| v.as_str()).map(str::to_string),
+                    country: args.get("country").and_then(|v| v.as_str()).map(str::to_string),
+                    tier: args.get("tier").and_then(|v| v.as_str()).map(str::to_string),
+                    limit: args.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let res = db.crm_batch_create_deals(actor, req)?;
+            Ok(serde_json::json!({ "result": res }))
+        }
+        "koherent_crm_deal_move" => {
+            let did = args
+                .get("deal_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("deal_id required"))?;
+            let stage = args
+                .get("stage")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("stage required"))?;
+            let dispatch = args.get("dispatch").and_then(|v| v.as_bool());
+            let note = args.get("note").and_then(|v| v.as_str());
+            let moved = db.crm_move_deal(actor, did, stage, dispatch, note)?;
+            Ok(serde_json::json!({ "moved": moved }))
+        }
+        "koherent_crm_deal_attach" => {
+            let did = args
+                .get("deal_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("deal_id required"))?;
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("kind required"))?;
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("title required"))?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("path required"))?;
+            let deal = db.crm_attach_artifact(actor, did, kind, title, path)?;
+            Ok(serde_json::json!({ "deal": deal }))
         }
         other => anyhow::bail!("unknown tool '{other}'"),
     }
