@@ -143,11 +143,20 @@ pub fn gate_prompt_for_card(
         block_payload
             .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
             .and_then(|v| {
-                v.get("reason")
+                let reason = v
+                    .get("reason")
                     .and_then(|r| r.as_str())
                     .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())?;
+                let needs_input = v.get("kind").and_then(|k| k.as_str()) == Some("needs_input");
+                Some(if needs_input && !has_ask_fields(&reason) {
+                    // A free-text question ("Svara 1, 2 eller 3 …") is still a question: tag it
+                    // so the Tasks panel shows the answer field instead of an Approve button.
+                    format!("Need: {reason}")
+                } else {
+                    reason
+                })
             })
-            .filter(|r| !r.is_empty())
     } else {
         None
     };
@@ -156,6 +165,14 @@ pub fn gate_prompt_for_card(
         .or_else(|| result.map(str::to_string))
         .or_else(|| last_error.map(str::to_string))
         .unwrap_or_else(|| format!("Hermes 1.0 card {card_id} is {status}"))
+}
+
+/// True when a block reason already carries the structured-ask lines the panel parses.
+fn has_ask_fields(reason: &str) -> bool {
+    reason.lines().any(|l| {
+        let l = l.trim_start().to_ascii_lowercase();
+        l.starts_with("need:") || l.starts_with("how to reply:")
+    })
 }
 
 fn query_cards_from_conn(conn: &Connection) -> Vec<(HermesCardSummary, Option<String>)> {
@@ -1168,6 +1185,29 @@ mod gate_prompt_tests {
         assert_eq!(
             gate_prompt_for_card("hk_1", "blocked", None, None, None, None),
             "Hermes 1.0 card hk_1 is blocked"
+        );
+    }
+
+    #[test]
+    fn a_free_text_needs_input_reason_is_tagged_as_a_question() {
+        // The panel only hides Approve and shows the answer field when it finds Need:/How to reply:.
+        let free = r#"{"reason": "Svara 1, 2 eller 3: 1 = radera kopiorna; 3 = radera inget.", "kind": "needs_input"}"#;
+        assert_eq!(
+            gate_prompt_for_card("hk_1", "blocked", Some(free), None, None, None),
+            "Need: Svara 1, 2 eller 3: 1 = radera kopiorna; 3 = radera inget."
+        );
+        // Other block kinds (e.g. a plain approval) keep their text, so Approve stays.
+        let approval = r#"{"reason": "Godkänn deploy", "kind": "needs_approval"}"#;
+        assert_eq!(
+            gate_prompt_for_card("hk_1", "blocked", Some(approval), None, None, None),
+            "Godkänn deploy"
+        );
+        // An ask that already has the lines is not double-tagged.
+        let structured =
+            r#"{"reason": "Subject: X\nHow to reply: \"A\" eller \"B\"", "kind": "needs_input"}"#;
+        assert_eq!(
+            gate_prompt_for_card("hk_1", "blocked", Some(structured), None, None, None),
+            "Subject: X\nHow to reply: \"A\" eller \"B\""
         );
     }
 
