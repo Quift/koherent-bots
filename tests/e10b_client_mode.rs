@@ -432,8 +432,7 @@ fn unsupported_command_errors_without_local_write() {
         vec!["import-vault"],
         vec!["ooda", "scan"],
         vec!["token", "create", "--for-actor", "pierre-emil"],
-        // These two used to return before client mode was checked and wrote locally.
-        vec!["mcp"],
+        // `serve` used to return before client mode was checked and wrote locally.
         vec!["serve", "--bind", "127.0.0.1:0"],
     ] {
         let out = run_remote_raw(&server, &fallback, &cmd);

@@ -353,6 +353,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/finance/books/{book_id}/sie4-import",
             post(fin_import_sie4_handler),
         )
+        .route("/api/v1/mcp", post(mcp_jsonrpc_handler))
         .route("/api/v1/tasks/{id}/toggle", post(toggle_task_handler))
         .route(
             "/api/v1/documents",
@@ -2701,4 +2702,15 @@ async fn fin_import_sie4_handler(
     let actor = authenticate(&state, &db, &headers, None)?;
     let result = db.fin_import_sie4(&actor, &book_id, req.sie_text.as_bytes(), req.auto_post)?;
     Ok(Json(serde_json::json!({ "ok": true, "result": result })))
+}
+
+async fn mcp_jsonrpc_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.open_db()?;
+    let actor = authenticate(&state, &db, &headers, None)?;
+    let resp = crate::mcp::handle_mcp_request(&db, &actor, &req);
+    Ok(Json(serde_json::json!({ "response": resp })))
 }

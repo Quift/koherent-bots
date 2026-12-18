@@ -461,6 +461,101 @@ pub fn handle_mcp_request(
                             },
                             "required": ["book_id"]
                         }
+                    },
+                    {
+                        "name": "koherent_crm_upsert_contact",
+                        "description": "Create or update a CRM contact (with KONTAKT_SPEC quality & source_url) and optionally link it to a deal with a buying role.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "org_id": { "type": "string" },
+                                "account_id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "role": { "type": "string" },
+                                "email": { "type": "string" },
+                                "phone": { "type": "string" },
+                                "linkedin_url": { "type": "string" },
+                                "contact_quality": { "type": "string" },
+                                "source_url": { "type": "string" },
+                                "deal_id": { "type": "string" },
+                                "deal_role": { "type": "string" },
+                                "is_primary": { "type": "boolean" }
+                            },
+                            "required": ["org_id", "name"]
+                        }
+                    },
+                    {
+                        "name": "koherent_crm_account_tag",
+                        "description": "Add or remove tags on a CRM account (e.g. har-kontakt, tier-a, aeo-audit-klar).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "account_id": { "type": "string" },
+                                "add": { "type": "array", "items": { "type": "string" } },
+                                "remove": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["account_id"]
+                        }
+                    },
+                    {
+                        "name": "koherent_crm_log_interaction",
+                        "description": "Log an interaction (research, email_draft, email_sent, email_reply, call, meeting, note) on a CRM deal/account.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "deal_id": { "type": "string" },
+                                "account_id": { "type": "string" },
+                                "contact_id": { "type": "string" },
+                                "kind": { "type": "string" },
+                                "summary": { "type": "string" },
+                                "detail_md": { "type": "string" },
+                                "artifact_path": { "type": "string" }
+                            },
+                            "required": ["kind", "summary"]
+                        }
+                    },
+                    {
+                        "name": "koherent_fin_add_receipts",
+                        "description": "Insert itemized store receipt lines into a household book (auto-computes rolling 25->24 budget period).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "book_id": { "type": "string" },
+                                "items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "receipt_date": { "type": "string" },
+                                            "store": { "type": "string" },
+                                            "category": { "type": "string" },
+                                            "product": { "type": "string" },
+                                            "amount_minor": { "type": "integer" },
+                                            "is_discount": { "type": "boolean" },
+                                            "is_grocery_budget": { "type": "boolean" }
+                                        },
+                                        "required": ["receipt_date", "store", "category", "product", "amount_minor"]
+                                    }
+                                }
+                            },
+                            "required": ["book_id", "items"]
+                        }
+                    },
+                    {
+                        "name": "koherent_fin_reconcile_bank_tx",
+                        "description": "Prepare a draft double-entry voucher from an unmatched bank transaction (keep auto_post=false for human BFL approval).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "tx_id": { "type": "string" },
+                                "contra_account_code": { "type": "string" },
+                                "vat_account_code": { "type": "string" },
+                                "vat_minor": { "type": "integer" },
+                                "description": { "type": "string" },
+                                "auto_post": { "type": "boolean" }
+                            },
+                            "required": ["tx_id", "contra_account_code"]
+                        }
                     }
                 ]
             }),
@@ -879,6 +974,105 @@ fn dispatch_tool_call(
             let report = db.fin_household_budget_report(actor, book_id)?;
             Ok(serde_json::json!({ "report": report }))
         }
+        "koherent_crm_upsert_contact" => {
+            let req = crate::crm::NewCrmContact {
+                org_id: args
+                    .get("org_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("org_id required"))?
+                    .to_string(),
+                account_id: args.get("account_id").and_then(|v| v.as_str()).map(str::to_string),
+                name: args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("name required"))?
+                    .to_string(),
+                role: args.get("role").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                email: args.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                phone: args.get("phone").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                linkedin_url: args.get("linkedin_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                contact_quality: args.get("contact_quality").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                source_url: args.get("source_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                relation: "prospect".to_string(),
+                ..Default::default()
+            };
+            let contact = db.crm_upsert_contact(actor, req)?;
+            if let Some(deal_id) = args.get("deal_id").and_then(|v| v.as_str()) {
+                let role = args
+                    .get("deal_role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("decision_maker");
+                let is_primary = args
+                    .get("is_primary")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let _ = db.crm_link_deal_contact(actor, deal_id, &contact.id, role, is_primary, "")?;
+            }
+            Ok(serde_json::json!({ "contact": contact }))
+        }
+        "koherent_crm_account_tag" => {
+            let aid = args
+                .get("account_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("account_id required"))?;
+            let add: Vec<String> = args
+                .get("add")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let remove: Vec<String> = args
+                .get("remove")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let account = db.crm_update_account_tags(actor, aid, &add, &remove, None)?;
+            Ok(serde_json::json!({ "account": account }))
+        }
+        "koherent_crm_log_interaction" => {
+            let req: crate::crm::NewCrmInteraction = serde_json::from_value(args.clone())?;
+            let interaction = db.crm_log_interaction(actor, req)?;
+            Ok(serde_json::json!({ "interaction": interaction }))
+        }
+        "koherent_fin_add_receipts" => {
+            let book_id = args
+                .get("book_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("book_id required"))?;
+            let items: Vec<crate::finance::NewFinReceiptItem> = serde_json::from_value(
+                args.get("items")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("items required"))?,
+            )?;
+            let inserted = db.fin_add_receipt_items(actor, book_id, items)?;
+            Ok(serde_json::json!({ "inserted": inserted }))
+        }
+        "koherent_fin_reconcile_bank_tx" => {
+            let tx_id = args
+                .get("tx_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("tx_id required"))?;
+            let req = crate::finance::ReconcileBankTxRequest {
+                voucher_id: None,
+                contra_account_code: args
+                    .get("contra_account_code")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                vat_account_code: args
+                    .get("vat_account_code")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                vat_minor: args.get("vat_minor").and_then(|v| v.as_i64()),
+                description: args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                auto_post: args
+                    .get("auto_post")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                invoice_id: None,
+            };
+            let tx = db.fin_reconcile_bank_tx(actor, tx_id, req)?;
+            Ok(serde_json::json!({ "transaction": tx }))
+        }
         other => anyhow::bail!("unknown tool '{other}'"),
     }
 }
@@ -929,6 +1123,67 @@ pub async fn run_mcp_stdio(db_path: &std::path::Path, actor_id: &str) -> Result<
             s.push('\n');
             stdout.write_all(s.as_bytes()).await?;
             stdout.flush().await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Runs the line-delimited JSON-RPC 2.0 MCP server on stdin/stdout by forwarding
+/// each request over authenticated HTTP to `POST /api/v1/mcp` on `koherentd`.
+pub async fn run_mcp_stdio_remote(cfg: &crate::client::RemoteConfig) -> Result<()> {
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut lines = BufReader::new(stdin).lines();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                });
+                let mut s = serde_json::to_string(&err_resp)?;
+                s.push('\n');
+                stdout.write_all(s.as_bytes()).await?;
+                stdout.flush().await?;
+                continue;
+            }
+        };
+
+        let cfg_clone = cfg.clone();
+        let req_clone = req.clone();
+        let res = tokio::task::spawn_blocking(move || cfg_clone.post("/api/v1/mcp", &req_clone))
+            .await?;
+
+        match res {
+            Ok(v) => {
+                if let Some(resp) = v.get("response").filter(|r| !r.is_null()) {
+                    let mut s = serde_json::to_string(resp)?;
+                    s.push('\n');
+                    stdout.write_all(s.as_bytes()).await?;
+                    stdout.flush().await?;
+                }
+            }
+            Err(e) => {
+                if let Some(id) = req.get("id").cloned() {
+                    let err_resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": format!("remote koherent MCP error: {e}") }
+                    });
+                    let mut s = serde_json::to_string(&err_resp)?;
+                    s.push('\n');
+                    stdout.write_all(s.as_bytes()).await?;
+                    stdout.flush().await?;
+                }
+            }
         }
     }
 

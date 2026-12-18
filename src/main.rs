@@ -1131,7 +1131,6 @@ async fn main() -> Result<()> {
 
     if let Some(cfg) = &remote {
         let refused = match &cli.command {
-            Commands::Mcp => Some("mcp"),
             Commands::Serve { .. } => Some("serve"),
             // E12a: tidy runs against a local koherent.db or a copy, like import-vault.
             Commands::Tidy { .. } => Some("tidy scan"),
@@ -1152,6 +1151,9 @@ async fn main() -> Result<()> {
     }
 
     if matches!(cli.command, Commands::Mcp) {
+        if let Some(cfg) = &remote {
+            return koherent::mcp::run_mcp_stdio_remote(cfg).await;
+        }
         return run_mcp_stdio(&cli.db, &cli.actor).await;
     }
 
