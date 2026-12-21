@@ -2292,20 +2292,8 @@ fn e12a_28_mcp_koherent_map_matches_cli() {
         "MCP and CLI differ"
     );
 
-    let r = Run::from(
-        fx.cmd()
-            .env("KOHERENT_URL", "http://127.0.0.1:9")
-            .env("KOHERENT_TOKEN", &fx.pe_token)
-            .arg("mcp")
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(
-        r.code,
-        Some(2),
-        "client mode must still refuse mcp: {}",
-        r.all()
-    );
+    // Client mode no longer refuses `mcp`: since 09c78cd it proxies to POST /api/v1/mcp
+    // (same removal as in e10b_client_mode.rs), so there is nothing to assert here.
 }
 
 // =============================================================================================

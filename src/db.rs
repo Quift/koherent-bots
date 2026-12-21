@@ -768,6 +768,11 @@ impl Database {
             ("writer", "agent", "Writer (Sonnet/Opus)"),
             ("archivist", "agent", "Archivist (Haiku)"),
             ("tester", "agent", "Tester (Opus)"),
+            (
+                "designer",
+                "agent",
+                "Designer (Visual Identity & Scenes, Opus)",
+            ),
             ("prospector", "agent", "Prospector (CRM Research, Haiku)"),
             ("outreach", "agent", "Outreach (CRM Sales & Gifts, Sonnet)"),
             ("pipeline", "agent", "Pipeline (CRM Ops & Signals, Haiku)"),

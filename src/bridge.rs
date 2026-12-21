@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// Agent actors that are Hermes profiles (a case assigned to one of them is Hermes work).
-pub const DEFAULT_PROFILES: [&str; 9] = [
+pub const DEFAULT_PROFILES: [&str; 10] = [
     "hermes",
     "builder",
     "critic",
@@ -40,6 +40,9 @@ pub const DEFAULT_PROFILES: [&str; 9] = [
     "scout",
     "writer",
     "archivist",
+    // Designer owns visual identity and layered scenes; without it here `profile_for` would hand
+    // a case assigned to `designer` to the default profile (builder) instead of the designer.
+    "designer",
 ];
 
 /// `~/.hermes/kanban.db` unless `KOHERENT_HERMES_KANBAN_DB` / `HERMES_KANBAN_DB` says otherwise.
