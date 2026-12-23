@@ -39,5 +39,10 @@
   "notify.gateTitle": "Koherent — Decision Needed",
   "notify.openTasks": "Open Tasks",
   "panel.gateAnswerPlaceholder": "Your answer… (pick an option or type, Enter = send)",
-  "panel.send": "Send"
+  "panel.send": "Send",
+  "panel.copyCommand": "Copy command",
+  "panel.copied": "Copied ✓",
+  "panel.showMore": "Show all",
+  "panel.showLess": "Show less",
+  "panel.copyAll": "Copy all"
 }

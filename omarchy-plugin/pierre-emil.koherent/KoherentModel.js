@@ -20,6 +20,29 @@ function neutralizeMarkup(value, maxLen) {
   return s
 }
 
+// Full message for copyable views. Rendered only as PlainText, so & < > and newlines
+// stay intact; control and bidi-override characters are dropped (pastejacking).
+function cleanMessage(value, maxLen) {
+  var limit = maxLen || 8000
+  var s = String(value || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0B-\x1F\x7F-\x9F\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/g, "")
+    .trim()
+  return s.length > limit ? s.slice(0, limit - 1) + "…" : s
+}
+
+// Fenced shell blocks. A block that was cut off has no closing fence and is skipped.
+function extractCommands(value) {
+  var s = cleanMessage(value, 20000)
+  var re = /^[ \t]*```[ \t]*([A-Za-z]*)[ \t]*\n([\s\S]*?)\n[ \t]*```[ \t]*$/gm
+  var out = []
+  var m
+  while ((m = re.exec(s)) !== null && out.length < 5) {
+    if (/^(bash|sh|shell|zsh)$/i.test(m[1]) && m[2].trim()) out.push(m[2].trim())
+  }
+  return out
+}
+
 function shortDate(raw) {
   var s = String(raw || "").trim()
   if (!s) return ""
@@ -75,7 +98,9 @@ function parseCaseRow(c) {
     askSubject: neutralizeMarkup(ask.subject, 160),
     askHow: neutralizeMarkup(ask.how, 300),
     askOptions: ask.options.map(function(o) { return neutralizeMarkup(o, 40) }),
-    needsInput: ask.needsInput
+    needsInput: ask.needsInput,
+    fullPrompt: cleanMessage(c.gate_prompt || c.status_detail || "", 8000),
+    commands: extractCommands(c.gate_prompt || c.status_detail || "")
   }
 }
 
@@ -141,7 +166,8 @@ function parseSummary(rawText) {
       status: hStatus,
       assignee: neutralizeMarkup(hc.assignee || "default", 24),
       blockKind: neutralizeMarkup(hc.block_kind || "", 32),
-      comment: neutralizeMarkup(hc.latest_comment || "", 180),
+      comment: cleanMessage(hc.latest_comment, 8000),
+      commands: extractCommands(hc.latest_comment),
       caseId: hc.koherent_case_id && isValidId(hc.koherent_case_id) ? String(hc.koherent_case_id) : "",
       needsReply: hStatus === "blocked" || hStatus === "review" || hStatus === "failed"
     })
@@ -160,7 +186,8 @@ function parseSummary(rawText) {
       sender: neutralizeMarkup(nr.sender_id || "hermes", 24),
       urgency: urg,
       title: neutralizeMarkup(nr.title, 96),
-      body: neutralizeMarkup(nr.body || "", 180),
+      body: cleanMessage(nr.body, 4000),
+      commands: extractCommands(nr.body),
       glyph: neutralizeMarkup(nr.glyph || "", 4),
       sticky: nr.sticky === true,
       caseId: nr.case_id && isValidId(nr.case_id) ? String(nr.case_id) : "",

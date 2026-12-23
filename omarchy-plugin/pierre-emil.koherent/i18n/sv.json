@@ -39,5 +39,10 @@
   "notify.gateTitle": "Koherent — Beslut krävs",
   "notify.openTasks": "Öppna Tasks",
   "panel.gateAnswerPlaceholder": "Ditt svar… (klicka ett alternativ eller skriv, Enter = skicka)",
-  "panel.send": "Skicka"
+  "panel.send": "Skicka",
+  "panel.copyCommand": "Kopiera kommando",
+  "panel.copied": "Kopierat ✓",
+  "panel.showMore": "Visa hela",
+  "panel.showLess": "Visa mindre",
+  "panel.copyAll": "Kopiera allt"
 }

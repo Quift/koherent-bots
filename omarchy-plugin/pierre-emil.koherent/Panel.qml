@@ -25,6 +25,15 @@ Panel {
   // True while an inline gate answer field has focus (keeps j/k/1-4 out of the text).
   property bool gateFieldFocused: false
 
+  // Kept here so "show more" survives the list rebuilding on data refresh.
+  property var expandedTexts: ({})
+
+  function toggleExpanded(key) {
+    var next = Object.assign({}, root.expandedTexts)
+    next[key] = !next[key]
+    root.expandedTexts = next
+  }
+
   readonly property var tabOrder: ["today", "cases", "hermes", "alerts"]
 
   readonly property var filteredCases: hostWidget
@@ -557,31 +566,15 @@ Panel {
                       wrapMode: Text.WordWrap
                     }
 
-                    Text {
+                    CopyableText {
                       width: parent.width
-                      textFormat: Text.PlainText
-                      visible: modelData.prompt !== ""
-                      text: modelData.prompt
-                      color: Qt.darker(root.contentForeground, 1.15)
-                      font.family: root.contentFontFamily
-                      font.pixelSize: Style.font.caption
-                      wrapMode: Text.WordWrap
-                      maximumLineCount: 12
-                      elide: Text.ElideRight
-                    }
-
-                    Text {
-                      width: parent.width
-                      textFormat: Text.PlainText
-                      visible: modelData.askHow !== ""
-                      text: "↪ " + modelData.askHow
-                      color: Qt.darker(root.contentForeground, 1.35)
-                      font.family: root.contentFontFamily
-                      font.pixelSize: Style.font.caption
-                      font.italic: true
-                      wrapMode: Text.WordWrap
-                      maximumLineCount: 4
-                      elide: Text.ElideRight
+                      visible: modelData.fullPrompt !== ""
+                      panel: root
+                      expandKey: "gate:" + modelData.id
+                      text: modelData.fullPrompt
+                      commands: modelData.commands
+                      textColor: Qt.darker(root.contentForeground, 1.15)
+                      fontFamily: root.contentFontFamily
                     }
 
                     // A question (needs_input): answer here. Option chips fill the field;
@@ -1044,15 +1037,15 @@ Panel {
                     }
                   }
 
-                  Text {
+                  CopyableText {
                     visible: modelData.comment !== ""
                     width: parent.width
-                    textFormat: Text.PlainText
+                    panel: root
+                    expandKey: "hermes:" + modelData.id
                     text: modelData.comment
-                    color: Qt.darker(root.contentForeground, 1.2)
-                    font.family: root.contentFontFamily
-                    font.pixelSize: Style.font.caption
-                    wrapMode: Text.WordWrap
+                    commands: modelData.commands
+                    textColor: Qt.darker(root.contentForeground, 1.2)
+                    fontFamily: root.contentFontFamily
                   }
 
                   Row {
@@ -1168,15 +1161,15 @@ Panel {
                     }
                   }
 
-                  Text {
+                  CopyableText {
                     visible: modelData.body !== ""
                     width: parent.width
-                    textFormat: Text.PlainText
+                    panel: root
+                    expandKey: "alert:" + modelData.id
                     text: modelData.body
-                    color: Qt.darker(root.contentForeground, 1.2)
-                    font.family: root.contentFontFamily
-                    font.pixelSize: Style.font.caption
-                    wrapMode: Text.WordWrap
+                    commands: modelData.commands
+                    textColor: Qt.darker(root.contentForeground, 1.2)
+                    fontFamily: root.contentFontFamily
                   }
 
                   Row {
