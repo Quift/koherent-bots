@@ -5,8 +5,23 @@ use crate::models::{
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+/// Prefix of the document paths the laptop stores in `documents.file_path` (normally the laptop
+/// home, so a vault file reads `$KOHERENT_VAULT_DIR/Documents/...`).
+pub const ENV_VAULT_DIR: &str = "KOHERENT_VAULT_DIR";
+/// Root of the nightly NAS mirror of the laptop's `Documents` tree (read-only on the server).
+pub const ENV_VAULT_MIRROR: &str = "KOHERENT_VAULT_MIRROR";
+
+/// A verification computed where the file actually is (the laptop), posted to the server so it
+/// never has to read a filesystem it cannot see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentVerification {
+    pub blake3_hash: String,
+    pub size_bytes: i64,
+    pub last_modified_at: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct NewDocument {
@@ -37,6 +52,38 @@ fn hash_file(path: &Path) -> Result<Option<(String, i64, String)>> {
         .map(|st| DateTime::<Utc>::from(st).to_rfc3339())
         .unwrap_or_else(now_iso);
     Ok(Some((hash, size, mtime)))
+}
+
+/// Maps a laptop `file_path` onto its copy in the nightly NAS mirror.
+///
+/// `vault_dir` is the prefix those paths are stored with on the laptop (so a vault file is
+/// `<vault_dir>/Documents/<rel>`) and `mirror_root` is the mounted mirror. The nightly rsync
+/// keeps `personal/` and `professional/` at the mirror root and archives every other top-level
+/// folder (`planning/`, `sync/`, …) under `_archive/vault-mirror/`.
+fn mirror_target(mirror_root: &Path, vault_dir: &Path, file_path: &str) -> Option<PathBuf> {
+    let rel = Path::new(file_path)
+        .strip_prefix(vault_dir.join("Documents"))
+        .ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let mut target = mirror_root.to_path_buf();
+    match rel.iter().next().and_then(|s| s.to_str()) {
+        Some("personal") | Some("professional") => target.push(rel),
+        _ => {
+            target.push("_archive/vault-mirror");
+            target.push(rel);
+        }
+    }
+    Some(target)
+}
+
+/// The mirror copy of `file_path`, when this host is configured for the fallback.
+fn nas_mirror_path(file_path: &str) -> Option<PathBuf> {
+    let read_env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+    let mirror = read_env(ENV_VAULT_MIRROR)?;
+    let vault = read_env(ENV_VAULT_DIR)?;
+    mirror_target(Path::new(&mirror), Path::new(&vault), file_path)
 }
 
 impl Database {
@@ -189,16 +236,58 @@ impl Database {
         Ok(())
     }
 
-    /// Marks `doc_id` verified against its current file contents and snapshots all upstream BLAKE3 hashes,
+    /// Marks `doc_id` fresh from its current file contents and snapshots all upstream BLAKE3 hashes,
     /// closing any open OODA tasks generated for this document.
+    ///
+    /// With `KOHERENT_VAULT_DIR`/`KOHERENT_VAULT_MIRROR` set, a vault path is hashed from the
+    /// nightly NAS mirror instead of the (usually invisible) laptop path.
     pub fn verify_document(&self, actor: &Actor, doc_id: &str) -> Result<(Document, EventRecord)> {
         let doc = self.get_document(doc_id)?;
-        let Some((hash, size, mtime)) = hash_file(Path::new(&doc.file_path))? else {
+        let (probe, mirrored) = match nas_mirror_path(&doc.file_path) {
+            Some(mirror_copy) => (mirror_copy, true),
+            None => (PathBuf::from(&doc.file_path), false),
+        };
+        let Some((hash, size, mtime)) = hash_file(&probe)? else {
+            if mirrored {
+                bail!(DbError::Conflict(
+                    "file is not in the NAS mirror yet".to_string()
+                ));
+            }
             bail!(DbError::Conflict(format!(
                 "cannot verify missing file '{}'",
                 doc.file_path
             )));
         };
+        self.apply_verification(actor, doc_id, hash, size, mtime)
+    }
+
+    /// Marks `doc_id` fresh with a hash/size/mtime computed by the caller (the laptop that can
+    /// read the file). No file-system access on this host.
+    pub fn verify_document_with_payload(
+        &self,
+        actor: &Actor,
+        doc_id: &str,
+        posted: DocumentVerification,
+    ) -> Result<(Document, EventRecord)> {
+        self.apply_verification(
+            actor,
+            doc_id,
+            posted.blake3_hash,
+            posted.size_bytes,
+            posted.last_modified_at,
+        )
+    }
+
+    fn apply_verification(
+        &self,
+        actor: &Actor,
+        doc_id: &str,
+        hash: String,
+        size: i64,
+        mtime: String,
+    ) -> Result<(Document, EventRecord)> {
+        // The row must exist before anything is written (a bad id is a 404, not a silent no-op).
+        self.get_document(doc_id)?;
         let ts = now_iso();
         self.conn.execute(
             "UPDATE documents
@@ -613,5 +702,90 @@ impl Database {
         };
         self.upsert_task(&task)?;
         Ok(task_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_target_follows_the_backup_layout() {
+        let mirror = Path::new("/mnt/nas/Documents");
+        let vault = Path::new("/home/pierre-emil");
+        let map = |p: &str| mirror_target(mirror, vault, p);
+
+        assert_eq!(
+            map("/home/pierre-emil/Documents/personal/journals/dag.md"),
+            Some(PathBuf::from("/mnt/nas/Documents/personal/journals/dag.md"))
+        );
+        assert_eq!(
+            map("/home/pierre-emil/Documents/professional/acme/brief.md"),
+            Some(PathBuf::from(
+                "/mnt/nas/Documents/professional/acme/brief.md"
+            ))
+        );
+        assert_eq!(
+            map("/home/pierre-emil/Documents/planning/contracts/records/elavtal-vattenfall.md"),
+            Some(PathBuf::from(
+                "/mnt/nas/Documents/_archive/vault-mirror/planning/contracts/records/elavtal-vattenfall.md"
+            ))
+        );
+        // Source repos live under ~/src, not under Documents: not a vault path, no translation.
+        assert_eq!(map("/home/pierre-emil/src/koherent/README.md"), None);
+        // The Documents root itself has no mirror copy.
+        assert_eq!(map("/home/pierre-emil/Documents"), None);
+    }
+
+    #[test]
+    fn posted_verification_writes_without_reading_the_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&tmp.path().join("koherent.db")).unwrap();
+        db.ensure_actor("pierre-emil", "human", "Pierre-Emil")
+            .unwrap();
+        let actor = db.get_actor("pierre-emil").unwrap().unwrap();
+
+        let absent = tmp.path().join("laptop/never-created.md");
+        let doc = db
+            .register_document(
+                &actor,
+                NewDocument {
+                    id: None,
+                    project_id: None,
+                    case_id: None,
+                    title: "Bara pa datorn".to_string(),
+                    file_path: absent.to_string_lossy().to_string(),
+                    doc_kind: "deliverable".to_string(),
+                    required: true,
+                    max_age_days: None,
+                    default_assignee_id: "hermes".to_string(),
+                    workflow_ref: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(doc.freshness_state, FreshnessState::Missing);
+        assert!(!absent.exists());
+
+        let hash = "c".repeat(64);
+        let (verified, _) = db
+            .verify_document_with_payload(
+                &actor,
+                &doc.id,
+                DocumentVerification {
+                    blake3_hash: hash.clone(),
+                    size_bytes: 42,
+                    last_modified_at: "2026-12-20T09:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(verified.freshness_state, FreshnessState::Fresh);
+        assert_eq!(verified.blake3_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(verified.size_bytes, Some(42));
+        assert_eq!(
+            verified.last_modified_at.as_deref(),
+            Some("2026-12-20T09:00:00Z")
+        );
+        assert!(verified.last_verified_at.is_some());
+        assert!(!absent.exists(), "the posted path must never be read");
     }
 }

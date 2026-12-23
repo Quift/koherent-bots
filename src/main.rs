@@ -2511,8 +2511,42 @@ fn run_client(
             DocCommands::Depend { .. } => {
                 return Err(ClientError::unsupported("doc depend").into());
             }
-            DocCommands::Verify { .. } => {
-                return Err(ClientError::unsupported("doc verify").into());
+            DocCommands::Verify { doc_id } => {
+                // The server cannot read this laptop's Documents tree (ProtectHome=tmpfs, another
+                // login), so hash the file where it actually is and post the result (README
+                // "doc verify"). An empty POST body keeps the server-side fallback.
+                let list = cfg.get("/api/v1/documents")?;
+                let docs: Vec<Document> = field(&list, "documents")?;
+                let doc = docs
+                    .iter()
+                    .find(|d| d.id == doc_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("document '{doc_id}' not found on the server")
+                    })?;
+                let path = std::path::Path::new(&doc.file_path);
+                let bytes = std::fs::read(path).map_err(|err| {
+                    anyhow::anyhow!("cannot read {} on this machine: {err}", path.display())
+                })?;
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+                let last_modified = std::fs::metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .map(|ts| chrono::DateTime::<chrono::Utc>::from(ts).to_rfc3339())
+                    .unwrap_or_else(|_| chrono::Utc::now().to_rfc3339());
+                let answer = cfg.post(
+                    &format!("/api/v1/documents/{}/verify", seg(&doc_id)),
+                    &json!({
+                        "blake3_hash": hash.clone(),
+                        "size_bytes": size,
+                        "last_modified_at": last_modified,
+                    }),
+                )?;
+                let verified = answer.get("document").cloned().unwrap_or(answer);
+                if as_json {
+                    pretty(&verified)?;
+                } else {
+                    println!("Verified document {doc_id} (BLAKE3: {hash})");
+                }
             }
         },
         Commands::Queue { lane, state, limit } => {

@@ -116,6 +116,12 @@ if [[ ! -f /usr/local/bin/koherent ]] || ! cmp -s "$BIN_SRC" /usr/local/bin/kohe
 fi
 
 # --- directories and configuration -----------------------------------------------------------------
+# Document verification: `koherent doc verify` on a laptop hashes the file there and POSTs the
+# BLAKE3, so koherentd never needs that laptop's Documents tree (the service runs with
+# ProtectHome=tmpfs, so /home is not visible anyway). Older clients that POST without a body are
+# served from the nightly NAS mirror if KOHERENT_VAULT_DIR (the laptop prefix of
+# documents.file_path, e.g. /home/pierre-emil) and KOHERENT_VAULT_MIRROR (the mirror root, e.g.
+# /mnt/nas/Documents) are set in /etc/koherent/koherent.env; see deploy/koherent.env.example.
 ensure_dir /var/lib/koherent 750 "$SVC_USER" "$SVC_GROUP"
 ensure_dir /etc/koherent 755 root root
 if [[ ! -f /etc/koherent/koherent.env ]]; then
