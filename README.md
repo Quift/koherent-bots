@@ -148,14 +148,19 @@ upstream hashes and closes the open OODA task. In client mode (`KOHERENT_URL`) t
 reads `documents.file_path` and POSTs `{"blake3_hash","size_bytes","last_modified_at"}` to
 `/api/v1/documents/{id}/verify`; the daemon stores those values without touching its own
 filesystem. The hash therefore comes from an authenticated actor on the LAN (Bearer token) that
-can read the file, and the server trusts it the way it trusts that token's document visibility.
+can read the file. The server trusts the posted hash from that token and does **not** re-check
+document visibility on this route: any authenticated token that knows a document id can mark that
+document fresh. The CLI itself only offers documents your token can list, but the endpoint does
+not enforce it.
 A bodyless POST keeps the old behaviour (the daemon hashes `file_path` itself), so older clients
 keep working. For a daemon that cannot read the laptop vault (`koherentd` runs with
 `ProtectHome=tmpfs`), set `KOHERENT_VAULT_DIR` and `KOHERENT_VAULT_MIRROR` (see
 `deploy/koherent.env.example`): bodyless verify then hashes the nightly NAS copy — `personal/`
 and `professional/` at the mirror root, every other top-level folder under
 `_archive/vault-mirror/` — and answers `409 file is not in the NAS mirror yet` for a file the
-03:30 rsync has not copied yet.
+03:30 rsync has not copied yet. In that fallback the stored `last_modified_at` is the mirror
+copy's mtime (the rsync time), not the original file's: the fallback proves the bytes the server
+can see, not when the laptop last touched them.
 
 ---
 
