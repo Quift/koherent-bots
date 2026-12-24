@@ -11,7 +11,7 @@ use crate::oidc::{
     OidcConfig, build_authorize_redirect_url, exchange_code_for_userinfo, random_url_safe_token,
     resolve_actor_from_claims,
 };
-use crate::ooda::NewDocument;
+use crate::ooda::{DocumentVerification, NewDocument};
 use crate::queue::{Lane, QueueFilter, StateFilter, UndependTarget};
 use crate::storage::{self, DEFAULT_HEAVY_THRESHOLD_BYTES};
 use crate::webapp::{INDEX_HTML, PWA_ICON_SVG, PWA_MANIFEST_JSON, PWA_SW_JS};
@@ -1199,13 +1199,61 @@ async fn register_doc_handler(
 async fn verify_doc_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
+    AxumPath(doc_id): AxumPath<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.open_db()?;
     let actor = authenticate(&state, &db, &headers, None)?;
-    let (doc, ev) = db.verify_document(&actor, &id)?;
+    let posted = parse_document_verification(&body)?;
+    let (doc, ev) = match posted {
+        Some(posted) => db.verify_document_with_payload(&actor, &doc_id, posted)?,
+        None => db.verify_document(&actor, &doc_id)?,
+    };
     state.publish(ev);
     Ok(Json(serde_json::json!({ "ok": true, "document": doc })))
+}
+
+/// The verification a laptop computes over a file the server cannot read. A bodyless POST keeps
+/// today's behaviour (the server hashes `documents.file_path` itself) so older clients keep
+/// working; a non-empty body must be complete and well-formed, because a bad hash must be
+/// rejected rather than written quietly.
+fn parse_document_verification(
+    body: &[u8],
+) -> Result<Option<DocumentVerification>, ApiError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|err| ApiError::bad_request(format!("body is not valid JSON: {err}")))?;
+    let hash = value
+        .get("blake3_hash")
+        .and_then(serde_json::Value::as_str)
+        .filter(|hash| {
+            hash.len() == 64
+                && hash
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        })
+        .ok_or_else(|| {
+            ApiError::bad_request("blake3_hash must be 64 lowercase hex characters")
+        })?;
+    let size_bytes = value
+        .get("size_bytes")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|size| *size >= 0)
+        .ok_or_else(|| ApiError::bad_request("size_bytes must be a non-negative integer"))?;
+    let last_modified_at = value
+        .get("last_modified_at")
+        .and_then(serde_json::Value::as_str)
+        .filter(|ts| chrono::DateTime::parse_from_rfc3339(ts).is_ok())
+        .ok_or_else(|| {
+            ApiError::bad_request("last_modified_at must be an RFC3339 timestamp")
+        })?;
+    Ok(Some(DocumentVerification {
+        blake3_hash: hash.to_string(),
+        size_bytes,
+        last_modified_at: last_modified_at.to_string(),
+    }))
 }
 
 async fn ooda_scan_handler(

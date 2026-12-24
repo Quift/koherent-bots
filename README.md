@@ -110,6 +110,7 @@ koherent notifications dismiss all
 # Register project deliverable/spec & run BLAKE3 OODA freshness inspection
 koherent doc register --project <proj_id> --title "Spec" --kind spec --path /path/to/spec.md
 koherent doc depend <downstream_doc_id> --on <upstream_doc_id>
+koherent doc verify <doc_id>          # local mode hashes the file; client mode does it on the laptop
 koherent ooda scan
 
 # Issue Bearer token for DAVx5 (GrapheneOS CalDAV), PWA, or Hermes
@@ -128,7 +129,7 @@ koherent --actor hermes mcp
 
 # Client mode (E10b): point the laptop CLI at the server. With KOHERENT_URL set, the everyday
 # commands (summary, queue, next, now, cases, show, add, close, gate/resolve-gate, task toggle,
-# rank, depend, schedule, notify, notifications, gcal list, …) go over REST instead of local
+# rank, depend, schedule, notify, notifications, gcal list, doc verify, …) go over REST instead of local
 # SQLite; unsupported commands fail with exit 2 and never write locally. Without KOHERENT_URL
 # nothing changes (local SQLite). Token: KOHERENT_TOKEN, KOHERENT_TOKEN_FILE, or ~/.config/koherent/token (0600).
 export KOHERENT_URL=http://192.168.1.247:8787 KOHERENT_TOKEN=koh_…
@@ -139,6 +140,27 @@ koherent --json summary
 koherent watch            # runs until stopped, reconnects with backoff
 koherent watch --once     # refresh the snapshots once and exit
 ```
+
+### `koherent doc verify` — local and client mode
+
+`doc verify <doc_id>` marks a document `fresh`: it stores BLAKE3, size and mtime, snapshots the
+upstream hashes and closes the open OODA task. In client mode (`KOHERENT_URL`) the **laptop**
+reads `documents.file_path` and POSTs `{"blake3_hash","size_bytes","last_modified_at"}` to
+`/api/v1/documents/{id}/verify`; the daemon stores those values without touching its own
+filesystem. The hash therefore comes from an authenticated actor on the LAN (Bearer token) that
+can read the file. The server trusts the posted hash from that token and does **not** re-check
+document visibility on this route: any authenticated token that knows a document id can mark that
+document fresh. The CLI itself only offers documents your token can list, but the endpoint does
+not enforce it.
+A bodyless POST keeps the old behaviour (the daemon hashes `file_path` itself), so older clients
+keep working. For a daemon that cannot read the laptop vault (`koherentd` runs with
+`ProtectHome=tmpfs`), set `KOHERENT_VAULT_DIR` and `KOHERENT_VAULT_MIRROR` (see
+`deploy/koherent.env.example`): bodyless verify then hashes the nightly NAS copy — `personal/`
+and `professional/` at the mirror root, every other top-level folder under
+`_archive/vault-mirror/` — and answers `409 file is not in the NAS mirror yet` for a file the
+03:30 rsync has not copied yet. In that fallback the stored `last_modified_at` is the mirror
+copy's mtime (the rsync time), not the original file's: the fallback proves the bytes the server
+can see, not when the laptop last touched them.
 
 ---
 
